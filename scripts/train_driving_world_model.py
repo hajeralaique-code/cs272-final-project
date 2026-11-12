@@ -23,9 +23,8 @@ sys.path.insert(
     str(Path(__file__).resolve().parent),
 )
 
-from train_world_model import (
-    AcceleratingWorldModelEnv,
-    execute_complete_turn,
+from envs.intersection_env import (
+    OccludedIntersectionEnv,
 )
 
 
@@ -33,137 +32,157 @@ from train_world_model import (
 # CONSTANTS
 # ============================================================
 
-# Knowledge state:
-#
-# 0 ego speed
-# 1 ego x
-# 2 ego y
-#
-# 3 left known
-# 4 left x
-# 5 left speed
-#
-# 6 right known
-# 7 right x
-# 8 right speed
-
-STATE_SIZE = 9
-
 WAIT = 0
 TURN = 1
 
 ACTION_SIZE = 2
+
+REWARD_SCALE = 100.0
+
+# Waiting is allowed.
+# This simply makes unnecessary waiting slightly undesirable.
+WAIT_TIME_COST = -1.0
+
+
+# ============================================================
+# BEHAVIOR ENCODING
+# ============================================================
+
+BEHAVIOR_TO_VALUE = {
+    "decelerate": -1.0,
+    "constant": 0.0,
+    "accelerate": 1.0,
+}
+
+VALUE_TO_BEHAVIOR = {
+    -1: "decelerate",
+    0: "constant",
+    1: "accelerate",
+}
+
+
+# ============================================================
+# KNOWLEDGE STATE
+# ============================================================
+#
+# The world model receives what the ego currently knows.
+#
+#  0  ego speed
+#  1  ego x
+#  2  ego y
+#
+#  3  left occlusion level
+#  4  left locally visible
+#  5  left physical state known
+#  6  left x belief
+#  7  left speed belief
+#  8  left state age
+#  9  left behavior known
+# 10  left behavior
+# 11  left behavior age
+#
+# 12  right occlusion level
+# 13  right locally visible
+# 14  right physical state known
+# 15  right x belief
+# 16  right speed belief
+# 17  right state age
+# 18  right behavior known
+# 19  right behavior
+# 20  right behavior age
+#
+# Age is normalized by AGE_SCALE. A fresh sensor measurement
+# or communication reply has age 0. A remembered/predicted
+# belief becomes older after each WAIT.
+#
+# FULL OCCLUSION REQUEST:
+#     returns x + speed and refreshes state age
+#
+# PARTIAL OCCLUSION REQUEST:
+#     returns behavior and refreshes behavior age
+#
+# Local sensing can reveal x + speed whenever a vehicle is
+# physically visible, refreshing state age to zero.
+#
+# No age threshold is used to decide whether to communicate.
+# PPO will later learn whether freshness is valuable.
+# ============================================================
+
+AGE_SCALE = 10.0
+MAX_NORMALIZED_AGE = 1.0
+
+STATE_SIZE = 21
 
 MODEL_INPUT_SIZE = (
     STATE_SIZE
     + ACTION_SIZE
 )
 
-# Real task reward scale.
-REWARD_SCALE = 100.0
 
-# Small task-level time cost.
+# ============================================================
+# STATE INDICES
+# ============================================================
+
+EGO_SPEED = 0
+EGO_X = 1
+EGO_Y = 2
+
+LEFT_OCCLUSION = 3
+LEFT_VISIBLE = 4
+LEFT_STATE_KNOWN = 5
+LEFT_X = 6
+LEFT_SPEED = 7
+LEFT_STATE_AGE = 8
+LEFT_BEHAVIOR_KNOWN = 9
+LEFT_BEHAVIOR = 10
+LEFT_BEHAVIOR_AGE = 11
+
+RIGHT_OCCLUSION = 12
+RIGHT_VISIBLE = 13
+RIGHT_STATE_KNOWN = 14
+RIGHT_X = 15
+RIGHT_SPEED = 16
+RIGHT_STATE_AGE = 17
+RIGHT_BEHAVIOR_KNOWN = 18
+RIGHT_BEHAVIOR = 19
+RIGHT_BEHAVIOR_AGE = 20
+
+
+# ============================================================
+# CONTINUOUS DYNAMICS INDICES
+# ============================================================
 #
-# This does NOT tell the car when it is safe.
-# It only says:
-#
-#     if two choices eventually succeed equally,
-#     finishing sooner is better.
-#
-# -1 physical reward becomes -0.01 normalized reward.
-WAIT_TIME_COST = -1.0
-
-
-# ============================================================
-# TRUE PHYSICAL STATE
+# The learned model predicts physical motion. Ages are updated
+# deterministically because they are timestamps/freshness, not
+# hidden road dynamics.
 # ============================================================
 
-def get_true_state(env):
-    """
-    Full physical state.
+CONTINUOUS_INDICES = np.asarray(
+    [
+        EGO_SPEED,
+        EGO_X,
+        EGO_Y,
 
-    Used only for simulator data collection and labels.
-    """
+        LEFT_X,
+        LEFT_SPEED,
 
-    ego = env.controlled_vehicles[0]
+        RIGHT_X,
+        RIGHT_SPEED,
+    ],
+    dtype=np.int64,
+)
 
-    return np.asarray(
-        [
-            ego.speed / 10.0,
-            ego.position[0] / 100.0,
-            ego.position[1] / 120.0,
-
-            env.left_traffic.position[0] / 100.0,
-            env.left_traffic.speed / 15.0,
-
-            env.right_traffic.position[0] / 100.0,
-            env.right_traffic.speed / 15.0,
-        ],
-        dtype=np.float32,
-    )
+CONTINUOUS_SIZE = len(
+    CONTINUOUS_INDICES
+)
 
 
-# ============================================================
-# KNOWLEDGE STATE
-# ============================================================
-
-def make_knowledge_state(
-    true_state,
-    left_known,
-    right_known,
-):
-    """
-    Build what the ego actually knows.
-
-    Unknown traffic is represented as:
-
-        known = 0
-        x = 0
-        speed = 0
-
-    Known traffic is represented using its communicated /
-    observed state.
-    """
-
-    ego_speed = true_state[0]
-    ego_x = true_state[1]
-    ego_y = true_state[2]
-
-    if left_known:
-
-        left_x = true_state[3]
-        left_speed = true_state[4]
-
-    else:
-
-        left_x = 0.0
-        left_speed = 0.0
-
-    if right_known:
-
-        right_x = true_state[5]
-        right_speed = true_state[6]
-
-    else:
-
-        right_x = 0.0
-        right_speed = 0.0
-
-    return np.asarray(
-        [
-            ego_speed,
-            ego_x,
-            ego_y,
-
-            float(left_known),
-            left_x,
-            left_speed,
-
-            float(right_known),
-            right_x,
-            right_speed,
-        ],
-        dtype=np.float32,
+def increment_age(age):
+    return float(
+        min(
+            MAX_NORMALIZED_AGE,
+            float(age) + 1.0 / AGE_SCALE,
+        )
     )
 
 
@@ -190,8 +209,13 @@ def make_model_input(
 
     return np.concatenate(
         [
-            knowledge_state,
-            encode_action(action),
+            np.asarray(
+                knowledge_state,
+                dtype=np.float32,
+            ),
+            encode_action(
+                action
+            ),
         ]
     ).astype(
         np.float32
@@ -199,47 +223,390 @@ def make_model_input(
 
 
 # ============================================================
-# INFORMATION CASES
+# TRUE PHYSICAL STATE
 # ============================================================
+
+def get_true_state(env):
+    """
+    Full simulator state.
+
+    This function is used only for:
+        dataset construction
+        training targets
+        oracle/debugging
+
+    It is NOT automatically given to the ego.
+    """
+
+    ego = env.controlled_vehicles[0]
+
+    left = env.get_true_traffic_state(
+        "left"
+    )
+
+    right = env.get_true_traffic_state(
+        "right"
+    )
+
+    return {
+        "ego_speed":
+            float(
+                ego.speed
+            ),
+
+        "ego_x":
+            float(
+                ego.position[0]
+            ),
+
+        "ego_y":
+            float(
+                ego.position[1]
+            ),
+
+        "left_x":
+            float(
+                left["position"]
+            ),
+
+        "left_speed":
+            float(
+                left["speed"]
+            ),
+
+        "left_behavior":
+            left["behavior"],
+
+        "left_visible":
+            bool(
+                left["visible"]
+            ),
+
+        "left_occlusion":
+            left["occlusion"],
+
+        "right_x":
+            float(
+                right["position"]
+            ),
+
+        "right_speed":
+            float(
+                right["speed"]
+            ),
+
+        "right_behavior":
+            right["behavior"],
+
+        "right_visible":
+            bool(
+                right["visible"]
+            ),
+
+        "right_occlusion":
+            right["occlusion"],
+    }
+
+
+# ============================================================
+# NORMALIZATION
+# ============================================================
+
+def normalize_x(x):
+
+    return float(x) / 100.0
+
+
+def normalize_speed(speed):
+
+    return float(speed) / 15.0
+
+
+def normalize_ego_y(y):
+
+    return float(y) / 120.0
+
+
+def encode_behavior(
+    behavior,
+):
+
+    return float(
+        BEHAVIOR_TO_VALUE[
+            behavior
+        ]
+    )
+
+
+# ============================================================
+# INFORMATION / BELIEF DESCRIPTION
+# ============================================================
+
+def make_information_state(
+    left_request=False,
+    right_request=False,
+):
+    """
+    Describe which communication replies have been obtained.
+
+    These are NOT hard-coded driving decisions.
+
+    During training-data generation we expose the world model
+    to multiple possible information conditions so it learns
+    what predictions are possible with different messages.
+
+    A request means:
+
+        PARTIAL side:
+            behavior becomes known
+
+        FULL side:
+            x + speed become known
+
+    Local sensing is handled separately and always applies
+    whenever traffic is actually visible.
+    """
+
+    return {
+        "left_request":
+            bool(
+                left_request
+            ),
+
+        "right_request":
+            bool(
+                right_request
+            ),
+    }
+
 
 INFORMATION_CASES = (
-    (False, False),  # NONE
-    (True, False),   # LEFT
-    (False, True),   # RIGHT
-    (True, True),    # BOTH
+    make_information_state(
+        False,
+        False,
+    ),
+    make_information_state(
+        True,
+        False,
+    ),
+    make_information_state(
+        False,
+        True,
+    ),
+    make_information_state(
+        True,
+        True,
+    ),
 )
 
 
 # ============================================================
-# CONTINUOUS STATE INDICES
+# KNOWLEDGE STATE CONSTRUCTION
 # ============================================================
 
-# We do NOT learn deltas for:
-#
-# index 3 = left known
-# index 6 = right known
-#
-# Those are information-mask variables controlled by sensing /
-# communication, not physical dynamics.
+def make_knowledge_state(
+    env,
+    information_state,
+):
+    """
+    Construct an INITIAL ego belief.
 
-CONTINUOUS_INDICES = np.asarray(
-    [
-        0,  # ego speed
-        1,  # ego x
-        2,  # ego y
+    This helper is mainly kept for compatibility with planner
+    and evaluation code.
 
-        4,  # left x
-        5,  # left speed
+    At the instant this state is constructed:
+        visible local measurements have age 0
+        requested messages have age 0
+        unknown information has age 0 and known flag 0
 
-        7,  # right x
-        8,  # right speed
-    ],
-    dtype=np.int64,
-)
+    Persistent aging/propagation across WAIT steps is handled
+    by collect_dataset() and apply_state_delta().
+    """
 
-CONTINUOUS_SIZE = len(
-    CONTINUOUS_INDICES
-)
+    true_state = get_true_state(
+        env
+    )
+
+    left_requested = bool(
+        information_state[
+            "left_request"
+        ]
+    )
+
+    right_requested = bool(
+        information_state[
+            "right_request"
+        ]
+    )
+
+    left_partial = (
+        true_state[
+            "left_occlusion"
+        ]
+        == "partial"
+    )
+
+    right_partial = (
+        true_state[
+            "right_occlusion"
+        ]
+        == "partial"
+    )
+
+    left_visible = bool(
+        true_state[
+            "left_visible"
+        ]
+    )
+
+    right_visible = bool(
+        true_state[
+            "right_visible"
+        ]
+    )
+
+    left_state_known = (
+        left_visible
+        or (
+            left_requested
+            and not left_partial
+        )
+    )
+
+    left_behavior_known = (
+        left_requested
+        and left_partial
+    )
+
+    right_state_known = (
+        right_visible
+        or (
+            right_requested
+            and not right_partial
+        )
+    )
+
+    right_behavior_known = (
+        right_requested
+        and right_partial
+    )
+
+    left_x = (
+        normalize_x(
+            true_state[
+                "left_x"
+            ]
+        )
+        if left_state_known
+        else 0.0
+    )
+
+    left_speed = (
+        normalize_speed(
+            true_state[
+                "left_speed"
+            ]
+        )
+        if left_state_known
+        else 0.0
+    )
+
+    left_behavior = (
+        encode_behavior(
+            true_state[
+                "left_behavior"
+            ]
+        )
+        if left_behavior_known
+        else 0.0
+    )
+
+    right_x = (
+        normalize_x(
+            true_state[
+                "right_x"
+            ]
+        )
+        if right_state_known
+        else 0.0
+    )
+
+    right_speed = (
+        normalize_speed(
+            true_state[
+                "right_speed"
+            ]
+        )
+        if right_state_known
+        else 0.0
+    )
+
+    right_behavior = (
+        encode_behavior(
+            true_state[
+                "right_behavior"
+            ]
+        )
+        if right_behavior_known
+        else 0.0
+    )
+
+    return np.asarray(
+        [
+            normalize_speed(
+                true_state[
+                    "ego_speed"
+                ]
+            ),
+            normalize_x(
+                true_state[
+                    "ego_x"
+                ]
+            ),
+            normalize_ego_y(
+                true_state[
+                    "ego_y"
+                ]
+            ),
+
+            env.get_occlusion_level(
+                "left"
+            ),
+            float(
+                left_visible
+            ),
+            float(
+                left_state_known
+            ),
+            left_x,
+            left_speed,
+            0.0,
+            float(
+                left_behavior_known
+            ),
+            left_behavior,
+            0.0,
+
+            env.get_occlusion_level(
+                "right"
+            ),
+            float(
+                right_visible
+            ),
+            float(
+                right_state_known
+            ),
+            right_x,
+            right_speed,
+            0.0,
+            float(
+                right_behavior_known
+            ),
+            right_behavior,
+            0.0,
+        ],
+        dtype=np.float32,
+    )
 
 
 # ============================================================
@@ -251,33 +618,60 @@ def make_state_delta(
     next_knowledge,
 ):
     """
-    Predict physical CHANGE rather than absolute next state.
+    Predict changes rather than absolute next state.
 
-    This makes recursive world-model rollouts substantially
-    more stable.
+    If a physical traffic state is unknown, its x/speed delta
+    is forced to zero.
 
-    Unknown sides receive zero delta because their hidden state
-    is not part of the ego's belief.
+    This prevents the model from inventing hidden state.
     """
 
-    current_continuous = (
-        current_knowledge[
-            CONTINUOUS_INDICES
-        ]
+    current_knowledge = np.asarray(
+        current_knowledge,
+        dtype=np.float32,
     )
 
-    next_continuous = (
+    next_knowledge = np.asarray(
+        next_knowledge,
+        dtype=np.float32,
+    )
+
+    delta = (
         next_knowledge[
             CONTINUOUS_INDICES
         ]
-    )
-
-    return (
-        next_continuous
-        - current_continuous
+        -
+        current_knowledge[
+            CONTINUOUS_INDICES
+        ]
     ).astype(
         np.float32
     )
+
+    # LEFT x/speed occupy positions 3 and 4 in the continuous
+    # delta vector.
+    if (
+        current_knowledge[
+            LEFT_STATE_KNOWN
+        ]
+        < 0.5
+    ):
+
+        delta[3] = 0.0
+        delta[4] = 0.0
+
+    # RIGHT x/speed occupy positions 5 and 6.
+    if (
+        current_knowledge[
+            RIGHT_STATE_KNOWN
+        ]
+        < 0.5
+    ):
+
+        delta[5] = 0.0
+        delta[6] = 0.0
+
+    return delta
 
 
 # ============================================================
@@ -289,11 +683,18 @@ def apply_state_delta(
     predicted_delta,
 ):
     """
-    Convert model-predicted delta into a new knowledge state.
+    Apply learned physical dynamics to the ego's belief.
 
-    Known/unknown flags are carried forward exactly.
+    The learned model predicts physical motion.
 
-    Unknown sides remain zero.
+    Freshness is updated deterministically:
+        known state age += 1 decision step
+        known behavior age += 1 decision step
+
+    A later real sensor observation or communication reply can
+    reset the relevant age to zero.
+
+    This function never decides whether to communicate.
     """
 
     next_state = np.asarray(
@@ -301,44 +702,364 @@ def apply_state_delta(
         dtype=np.float32,
     ).copy()
 
-    next_state[
-        CONTINUOUS_INDICES
-    ] += np.asarray(
+    predicted_delta = np.asarray(
         predicted_delta,
         dtype=np.float32,
     )
 
-    left_known = bool(
-        knowledge_state[3]
+    next_state[
+        CONTINUOUS_INDICES
+    ] += predicted_delta
+
+    # Static episode descriptors.
+    next_state[
+        LEFT_OCCLUSION
+    ] = knowledge_state[
+        LEFT_OCCLUSION
+    ]
+
+    next_state[
+        RIGHT_OCCLUSION
+    ] = knowledge_state[
+        RIGHT_OCCLUSION
+    ]
+
+    # Preserve acquired knowledge.
+    next_state[
+        LEFT_STATE_KNOWN
+    ] = knowledge_state[
+        LEFT_STATE_KNOWN
+    ]
+
+    next_state[
+        RIGHT_STATE_KNOWN
+    ] = knowledge_state[
+        RIGHT_STATE_KNOWN
+    ]
+
+    next_state[
+        LEFT_BEHAVIOR_KNOWN
+    ] = knowledge_state[
+        LEFT_BEHAVIOR_KNOWN
+    ]
+
+    next_state[
+        RIGHT_BEHAVIOR_KNOWN
+    ] = knowledge_state[
+        RIGHT_BEHAVIOR_KNOWN
+    ]
+
+    next_state[
+        LEFT_BEHAVIOR
+    ] = knowledge_state[
+        LEFT_BEHAVIOR
+    ]
+
+    next_state[
+        RIGHT_BEHAVIOR
+    ] = knowledge_state[
+        RIGHT_BEHAVIOR
+    ]
+
+    # Age remembered information by one imagined decision step.
+    if (
+        next_state[
+            LEFT_STATE_KNOWN
+        ]
         >= 0.5
-    )
+    ):
+        next_state[
+            LEFT_STATE_AGE
+        ] = increment_age(
+            knowledge_state[
+                LEFT_STATE_AGE
+            ]
+        )
+    else:
+        next_state[
+            LEFT_STATE_AGE
+        ] = 0.0
 
-    right_known = bool(
-        knowledge_state[6]
+    if (
+        next_state[
+            RIGHT_STATE_KNOWN
+        ]
         >= 0.5
-    )
+    ):
+        next_state[
+            RIGHT_STATE_AGE
+        ] = increment_age(
+            knowledge_state[
+                RIGHT_STATE_AGE
+            ]
+        )
+    else:
+        next_state[
+            RIGHT_STATE_AGE
+        ] = 0.0
 
-    # Preserve exact information flags.
-    next_state[3] = float(
-        left_known
-    )
+    if (
+        next_state[
+            LEFT_BEHAVIOR_KNOWN
+        ]
+        >= 0.5
+    ):
+        next_state[
+            LEFT_BEHAVIOR_AGE
+        ] = increment_age(
+            knowledge_state[
+                LEFT_BEHAVIOR_AGE
+            ]
+        )
+    else:
+        next_state[
+            LEFT_BEHAVIOR_AGE
+        ] = 0.0
 
-    next_state[6] = float(
-        right_known
-    )
+    if (
+        next_state[
+            RIGHT_BEHAVIOR_KNOWN
+        ]
+        >= 0.5
+    ):
+        next_state[
+            RIGHT_BEHAVIOR_AGE
+        ] = increment_age(
+            knowledge_state[
+                RIGHT_BEHAVIOR_AGE
+            ]
+        )
+    else:
+        next_state[
+            RIGHT_BEHAVIOR_AGE
+        ] = 0.0
 
-    # Unknown information must stay unknown.
-    if not left_known:
+    # Infer current visibility only when a physical position
+    # belief exists. This is geometry, not a request rule.
+    if (
+        next_state[
+            LEFT_STATE_KNOWN
+        ]
+        >= 0.5
+    ):
+        left_x = float(
+            next_state[
+                LEFT_X
+            ]
+            * 100.0
+        )
 
-        next_state[4] = 0.0
-        next_state[5] = 0.0
+        left_boundary = (
+            35.0
+            if next_state[
+                LEFT_OCCLUSION
+            ] < 0.75
+            else 11.0
+        )
 
-    if not right_known:
+        next_state[
+            LEFT_VISIBLE
+        ] = float(
+            -left_boundary
+            <= left_x
+            <= left_boundary
+        )
+    else:
+        next_state[
+            LEFT_VISIBLE
+        ] = 0.0
 
-        next_state[7] = 0.0
-        next_state[8] = 0.0
+    if (
+        next_state[
+            RIGHT_STATE_KNOWN
+        ]
+        >= 0.5
+    ):
+        right_x = float(
+            next_state[
+                RIGHT_X
+            ]
+            * 100.0
+        )
+
+        right_boundary = (
+            35.0
+            if next_state[
+                RIGHT_OCCLUSION
+            ] < 0.75
+            else 11.0
+        )
+
+        next_state[
+            RIGHT_VISIBLE
+        ] = float(
+            -right_boundary
+            <= right_x
+            <= right_boundary
+        )
+    else:
+        next_state[
+            RIGHT_VISIBLE
+        ] = 0.0
+
+    # Unknown values stay clean.
+    if (
+        next_state[
+            LEFT_STATE_KNOWN
+        ]
+        < 0.5
+    ):
+        next_state[
+            LEFT_X
+        ] = 0.0
+        next_state[
+            LEFT_SPEED
+        ] = 0.0
+        next_state[
+            LEFT_STATE_AGE
+        ] = 0.0
+
+    if (
+        next_state[
+            RIGHT_STATE_KNOWN
+        ]
+        < 0.5
+    ):
+        next_state[
+            RIGHT_X
+        ] = 0.0
+        next_state[
+            RIGHT_SPEED
+        ] = 0.0
+        next_state[
+            RIGHT_STATE_AGE
+        ] = 0.0
+
+    if (
+        next_state[
+            LEFT_BEHAVIOR_KNOWN
+        ]
+        < 0.5
+    ):
+        next_state[
+            LEFT_BEHAVIOR
+        ] = 0.0
+        next_state[
+            LEFT_BEHAVIOR_AGE
+        ] = 0.0
+
+    if (
+        next_state[
+            RIGHT_BEHAVIOR_KNOWN
+        ]
+        < 0.5
+    ):
+        next_state[
+            RIGHT_BEHAVIOR
+        ] = 0.0
+        next_state[
+            RIGHT_BEHAVIOR_AGE
+        ] = 0.0
 
     return next_state
+
+
+# ============================================================
+# COMPLETE TURN EXECUTION
+# ============================================================
+
+def execute_complete_turn(
+    env,
+    max_steps=20,
+):
+    """
+    Execute the ego's complete left turn in the REAL simulator.
+
+    This is used only to obtain the actual task outcome for
+    world-model training/evaluation.
+
+    No safety rule is used.
+
+    Once TURN is selected, the ego executes the maneuver.
+    """
+
+    driving_actions = (
+        env.action_type.actions_indexes
+    )
+
+    terminated = False
+    truncated = False
+
+    returned_reward = 0.0
+
+    for _ in range(
+        max_steps
+    ):
+
+        (
+            _,
+            returned_reward,
+            terminated,
+            truncated,
+            _,
+        ) = env.step(
+            driving_actions[
+                "FASTER"
+            ]
+        )
+
+        ego = (
+            env.controlled_vehicles[0]
+        )
+
+        if ego.crashed:
+
+            return (
+                False,
+                True,
+                returned_reward,
+            )
+
+        # Once the ego has moved sufficiently through the turn
+        # and onto the destination road, count it as success.
+        #
+        # This is an outcome detector, not a safe-turn rule.
+        if (
+            ego.position[0]
+            < -8.0
+        ):
+
+            return (
+                True,
+                False,
+                returned_reward,
+            )
+
+        if (
+            terminated
+            or truncated
+        ):
+
+            break
+
+    ego = (
+        env.controlled_vehicles[0]
+    )
+
+    collision = bool(
+        ego.crashed
+    )
+
+    success = bool(
+        not collision
+        and ego.position[0] < -8.0
+    )
+
+    return (
+        success,
+        collision,
+        returned_reward,
+    )
 
 
 # ============================================================
@@ -350,11 +1071,6 @@ def get_terminal_reward(
     collision,
     returned_reward,
 ):
-    """
-    Use actual observed task outcome.
-
-    We intentionally keep terminal reward inside [-100, 100].
-    """
 
     if collision:
 
@@ -364,18 +1080,15 @@ def get_terminal_reward(
 
         return 100.0
 
-    # If helper returned a sensible scalar reward, preserve it.
     if np.isscalar(
         returned_reward
     ):
 
-        value = float(
-            returned_reward
-        )
-
         return float(
             np.clip(
-                value,
+                float(
+                    returned_reward
+                ),
                 -REWARD_SCALE,
                 REWARD_SCALE,
             )
@@ -393,31 +1106,32 @@ def collect_dataset(
     seed,
 ):
     """
-    Collect real HighwayEnv experience.
+    Collect experience from the randomized intersection.
 
-    Model learns:
+    Four parallel information histories are used only to give
+    the world model broad coverage:
 
-        knowledge state
-        + driving action
+        NONE
+        LEFT
+        RIGHT
+        BOTH
 
-            ->
+    For LEFT/RIGHT/BOTH, the corresponding communication
+    message is received ONCE at the beginning of the history.
+    It is not silently refreshed every WAIT.
 
-        continuous state delta
-        + normalized reward
-        + terminal probability
+    Afterward:
+        local sensing can refresh x/speed when visible
+        remembered x/speed is propagated while hidden
+        state age increases while no fresh state arrives
+        behavior age increases while no fresh behavior arrives
 
-    Full obstruction is still supported.
-
-    NONE means neither traffic vehicle is known.
-    LEFT / RIGHT / BOTH represent information obtained through
-    communication.
-
-    No TTC.
-    No safe-gap rule.
-    No hand-coded safe-turn rule.
+    This is dataset coverage, not a learned request policy.
     """
 
-    env = AcceleratingWorldModelEnv()
+    env = OccludedIntersectionEnv(
+        render_mode=None
+    )
 
     driving_actions = (
         env.action_type.actions_indexes
@@ -434,45 +1148,560 @@ def collect_dataset(
 
     physical_waits = 0
     physical_turns = 0
-
     successful_turns = 0
     collisions = 0
+
+    partial_left_count = 0
+    full_left_count = 0
+    partial_right_count = 0
+    full_right_count = 0
+
+    behavior_counts = {
+        "constant": 0,
+        "accelerate": 0,
+        "decelerate": 0,
+    }
 
     print(
         "\n========================================"
     )
-
     print(
-        "COLLECTING DRIVING WORLD-MODEL DATA"
+        "COLLECTING AGE-AWARE PERSISTENT-BELIEF DATA"
     )
-
     print(
         "========================================"
     )
 
+    def refresh_from_real_world(
+        belief,
+        information_state=None,
+        apply_communication=False,
+    ):
+        """
+        Fuse legitimate fresh information into a propagated
+        belief.
+
+        The belief is expected to have already been propagated
+        through the previous WAIT when this is called after an
+        environment step.
+
+        Local sensing always refreshes visible x/speed.
+
+        Communication is applied only when
+        apply_communication=True. In this dataset collector that
+        happens at history initialization, so messages can age.
+        """
+
+        true_state = get_true_state(
+            env
+        )
+
+        if belief is None:
+            belief = np.zeros(
+                STATE_SIZE,
+                dtype=np.float32,
+            )
+        else:
+            belief = np.asarray(
+                belief,
+                dtype=np.float32,
+            ).copy()
+
+        belief[
+            EGO_SPEED
+        ] = normalize_speed(
+            true_state[
+                "ego_speed"
+            ]
+        )
+        belief[
+            EGO_X
+        ] = normalize_x(
+            true_state[
+                "ego_x"
+            ]
+        )
+        belief[
+            EGO_Y
+        ] = normalize_ego_y(
+            true_state[
+                "ego_y"
+            ]
+        )
+
+        belief[
+            LEFT_OCCLUSION
+        ] = env.get_occlusion_level(
+            "left"
+        )
+        belief[
+            RIGHT_OCCLUSION
+        ] = env.get_occlusion_level(
+            "right"
+        )
+
+        left_visible = bool(
+            true_state[
+                "left_visible"
+            ]
+        )
+        right_visible = bool(
+            true_state[
+                "right_visible"
+            ]
+        )
+
+        belief[
+            LEFT_VISIBLE
+        ] = float(
+            left_visible
+        )
+        belief[
+            RIGHT_VISIBLE
+        ] = float(
+            right_visible
+        )
+
+        # Fresh local sensing.
+        if left_visible:
+            belief[
+                LEFT_STATE_KNOWN
+            ] = 1.0
+            belief[
+                LEFT_X
+            ] = normalize_x(
+                true_state[
+                    "left_x"
+                ]
+            )
+            belief[
+                LEFT_SPEED
+            ] = normalize_speed(
+                true_state[
+                    "left_speed"
+                ]
+            )
+            belief[
+                LEFT_STATE_AGE
+            ] = 0.0
+
+        if right_visible:
+            belief[
+                RIGHT_STATE_KNOWN
+            ] = 1.0
+            belief[
+                RIGHT_X
+            ] = normalize_x(
+                true_state[
+                    "right_x"
+                ]
+            )
+            belief[
+                RIGHT_SPEED
+            ] = normalize_speed(
+                true_state[
+                    "right_speed"
+                ]
+            )
+            belief[
+                RIGHT_STATE_AGE
+            ] = 0.0
+
+        # Optional fresh communication event.
+        if (
+            apply_communication
+            and information_state is not None
+        ):
+            left_requested = bool(
+                information_state[
+                    "left_request"
+                ]
+            )
+            right_requested = bool(
+                information_state[
+                    "right_request"
+                ]
+            )
+
+            left_partial = (
+                true_state[
+                    "left_occlusion"
+                ]
+                == "partial"
+            )
+            right_partial = (
+                true_state[
+                    "right_occlusion"
+                ]
+                == "partial"
+            )
+
+            if left_requested:
+                if left_partial:
+                    belief[
+                        LEFT_BEHAVIOR_KNOWN
+                    ] = 1.0
+                    belief[
+                        LEFT_BEHAVIOR
+                    ] = encode_behavior(
+                        true_state[
+                            "left_behavior"
+                        ]
+                    )
+                    belief[
+                        LEFT_BEHAVIOR_AGE
+                    ] = 0.0
+                else:
+                    belief[
+                        LEFT_STATE_KNOWN
+                    ] = 1.0
+                    belief[
+                        LEFT_X
+                    ] = normalize_x(
+                        true_state[
+                            "left_x"
+                        ]
+                    )
+                    belief[
+                        LEFT_SPEED
+                    ] = normalize_speed(
+                        true_state[
+                            "left_speed"
+                        ]
+                    )
+                    belief[
+                        LEFT_STATE_AGE
+                    ] = 0.0
+
+            if right_requested:
+                if right_partial:
+                    belief[
+                        RIGHT_BEHAVIOR_KNOWN
+                    ] = 1.0
+                    belief[
+                        RIGHT_BEHAVIOR
+                    ] = encode_behavior(
+                        true_state[
+                            "right_behavior"
+                        ]
+                    )
+                    belief[
+                        RIGHT_BEHAVIOR_AGE
+                    ] = 0.0
+                else:
+                    belief[
+                        RIGHT_STATE_KNOWN
+                    ] = 1.0
+                    belief[
+                        RIGHT_X
+                    ] = normalize_x(
+                        true_state[
+                            "right_x"
+                        ]
+                    )
+                    belief[
+                        RIGHT_SPEED
+                    ] = normalize_speed(
+                        true_state[
+                            "right_speed"
+                        ]
+                    )
+                    belief[
+                        RIGHT_STATE_AGE
+                    ] = 0.0
+
+        # Keep unknown fields clean.
+        if (
+            belief[
+                LEFT_STATE_KNOWN
+            ] < 0.5
+        ):
+            belief[
+                LEFT_X
+            ] = 0.0
+            belief[
+                LEFT_SPEED
+            ] = 0.0
+            belief[
+                LEFT_STATE_AGE
+            ] = 0.0
+
+        if (
+            belief[
+                RIGHT_STATE_KNOWN
+            ] < 0.5
+        ):
+            belief[
+                RIGHT_X
+            ] = 0.0
+            belief[
+                RIGHT_SPEED
+            ] = 0.0
+            belief[
+                RIGHT_STATE_AGE
+            ] = 0.0
+
+        if (
+            belief[
+                LEFT_BEHAVIOR_KNOWN
+            ] < 0.5
+        ):
+            belief[
+                LEFT_BEHAVIOR
+            ] = 0.0
+            belief[
+                LEFT_BEHAVIOR_AGE
+            ] = 0.0
+
+        if (
+            belief[
+                RIGHT_BEHAVIOR_KNOWN
+            ] < 0.5
+        ):
+            belief[
+                RIGHT_BEHAVIOR
+            ] = 0.0
+            belief[
+                RIGHT_BEHAVIOR_AGE
+            ] = 0.0
+
+        return belief
+
+    def propagate_belief_target(
+        belief,
+    ):
+        """
+        Construct the target belief after one WAIT without
+        leaking hidden future truth.
+
+        This uses simple belief propagation for the TRAINING
+        TARGET:
+            x <- x +/- speed * one decision step
+
+        The neural world model still learns this transition
+        from examples; the final planner does not call this
+        helper.
+
+        Behavior labels affect speed belief when known:
+            accelerate  -> +0.6 m/s per decision step
+            decelerate  -> -0.6 m/s per decision step
+            constant    -> unchanged
+
+        Direction:
+            left traffic moves toward +x
+            right traffic moves toward -x
+        """
+
+        next_belief = np.asarray(
+            belief,
+            dtype=np.float32,
+        ).copy()
+
+        # Age all remembered information first.
+        if (
+            next_belief[
+                LEFT_STATE_KNOWN
+            ] >= 0.5
+        ):
+            next_belief[
+                LEFT_STATE_AGE
+            ] = increment_age(
+                next_belief[
+                    LEFT_STATE_AGE
+                ]
+            )
+
+            left_speed = float(
+                next_belief[
+                    LEFT_SPEED
+                ] * 15.0
+            )
+
+            if (
+                next_belief[
+                    LEFT_BEHAVIOR_KNOWN
+                ] >= 0.5
+            ):
+                behavior = float(
+                    next_belief[
+                        LEFT_BEHAVIOR
+                    ]
+                )
+                left_speed = float(
+                    np.clip(
+                        left_speed + 0.6 * behavior,
+                        1.0,
+                        12.0,
+                    )
+                )
+
+            left_x = float(
+                next_belief[
+                    LEFT_X
+                ] * 100.0
+            )
+
+            left_x += left_speed
+
+            next_belief[
+                LEFT_X
+            ] = left_x / 100.0
+            next_belief[
+                LEFT_SPEED
+            ] = left_speed / 15.0
+
+        if (
+            next_belief[
+                RIGHT_STATE_KNOWN
+            ] >= 0.5
+        ):
+            next_belief[
+                RIGHT_STATE_AGE
+            ] = increment_age(
+                next_belief[
+                    RIGHT_STATE_AGE
+                ]
+            )
+
+            right_speed = float(
+                next_belief[
+                    RIGHT_SPEED
+                ] * 15.0
+            )
+
+            if (
+                next_belief[
+                    RIGHT_BEHAVIOR_KNOWN
+                ] >= 0.5
+            ):
+                behavior = float(
+                    next_belief[
+                        RIGHT_BEHAVIOR
+                    ]
+                )
+                right_speed = float(
+                    np.clip(
+                        right_speed + 0.6 * behavior,
+                        1.0,
+                        12.0,
+                    )
+                )
+
+            right_x = float(
+                next_belief[
+                    RIGHT_X
+                ] * 100.0
+            )
+
+            right_x -= right_speed
+
+            next_belief[
+                RIGHT_X
+            ] = right_x / 100.0
+            next_belief[
+                RIGHT_SPEED
+            ] = right_speed / 15.0
+
+        if (
+            next_belief[
+                LEFT_BEHAVIOR_KNOWN
+            ] >= 0.5
+        ):
+            next_belief[
+                LEFT_BEHAVIOR_AGE
+            ] = increment_age(
+                next_belief[
+                    LEFT_BEHAVIOR_AGE
+                ]
+            )
+
+        if (
+            next_belief[
+                RIGHT_BEHAVIOR_KNOWN
+            ] >= 0.5
+        ):
+            next_belief[
+                RIGHT_BEHAVIOR_AGE
+            ] = increment_age(
+                next_belief[
+                    RIGHT_BEHAVIOR_AGE
+                ]
+            )
+
+        return next_belief
+
     for episode in range(
         episodes
     ):
-
         env.reset(
-            seed=seed + episode
+            seed=(
+                seed
+                + episode
+            )
         )
+
+        scenario = (
+            env.get_scenario_description()
+        )
+
+        if (
+            scenario[
+                "left"
+            ][
+                "occlusion"
+            ] == "partial"
+        ):
+            partial_left_count += 1
+        else:
+            full_left_count += 1
+
+        if (
+            scenario[
+                "right"
+            ][
+                "occlusion"
+            ] == "partial"
+        ):
+            partial_right_count += 1
+        else:
+            full_right_count += 1
+
+        behavior_counts[
+            scenario[
+                "left"
+            ][
+                "behavior"
+            ]
+        ] += 1
+
+        behavior_counts[
+            scenario[
+                "right"
+            ][
+                "behavior"
+            ]
+        ] += 1
 
         terminated = False
         truncated = False
 
-        # ----------------------------------------------------
-        # RANDOM EXPLORATION
-        # ----------------------------------------------------
-        #
-        # This is for DATA COLLECTION only.
-        #
-        # It does not define the final driving strategy.
-        #
-        # Different random WAIT counts give us TURN outcomes
-        # from many traffic configurations.
-        # ----------------------------------------------------
+        # Initialize four histories. Communication is a fresh
+        # event here and will then age unless local sensing
+        # refreshes the physical state.
+        beliefs = []
 
+        for information_state in INFORMATION_CASES:
+            belief = refresh_from_real_world(
+                belief=None,
+                information_state=
+                    information_state,
+                apply_communication=True,
+            )
+            beliefs.append(
+                belief
+            )
+
+        # Random driving exploration only for dataset coverage.
         turn_after_waits = int(
             rng.integers(
                 0,
@@ -486,21 +1715,15 @@ def collect_dataset(
             terminated
             or truncated
         ):
-
-            current_true_state = (
-                get_true_state(
-                    env
-                )
-            )
-
-            # =================================================
-            # TURN EXPERIENCE
-            # =================================================
-
             if (
                 waits_completed
                 >= turn_after_waits
             ):
+                current_beliefs = [
+                    belief.copy()
+                    for belief
+                    in beliefs
+                ]
 
                 (
                     success,
@@ -514,10 +1737,8 @@ def collect_dataset(
                     get_terminal_reward(
                         success=
                             success,
-
                         collision=
                             collision,
-
                         returned_reward=
                             returned_reward,
                     )
@@ -528,72 +1749,52 @@ def collect_dataset(
                     / REWARD_SCALE
                 )
 
-                for (
-                    left_known,
-                    right_known,
-                ) in INFORMATION_CASES:
-
-                    knowledge_state = (
-                        make_knowledge_state(
-                            true_state=
-                                current_true_state,
-
-                            left_known=
-                                left_known,
-
-                            right_known=
-                                right_known,
-                        )
-                    )
-
-                    model_input = (
+                for knowledge_state in current_beliefs:
+                    inputs.append(
                         make_model_input(
                             knowledge_state=
                                 knowledge_state,
-
                             action=
                                 TURN,
                         )
                     )
-
-                    # TURN is terminal, so dynamics output is
-                    # ignored during training.
-                    dummy_delta = np.zeros(
-                        CONTINUOUS_SIZE,
-                        dtype=np.float32,
-                    )
-
-                    inputs.append(
-                        model_input
-                    )
-
                     state_deltas.append(
-                        dummy_delta
+                        np.zeros(
+                            CONTINUOUS_SIZE,
+                            dtype=np.float32,
+                        )
                     )
-
                     rewards.append(
                         normalized_reward
                     )
-
                     terminals.append(
                         1.0
                     )
 
                 physical_turns += 1
-
                 successful_turns += int(
                     success
                 )
-
                 collisions += int(
                     collision
                 )
-
                 break
 
-            # =================================================
-            # WAIT EXPERIENCE
-            # =================================================
+            current_beliefs = [
+                belief.copy()
+                for belief
+                in beliefs
+            ]
+
+            # First build belief predictions from information
+            # available BEFORE the real environment advances.
+            propagated_beliefs = [
+                propagate_belief_target(
+                    belief
+                )
+                for belief
+                in current_beliefs
+            ]
 
             (
                 _,
@@ -607,124 +1808,80 @@ def collect_dataset(
                 ]
             )
 
-            next_true_state = (
-                get_true_state(
-                    env
+            # Fuse only legitimate fresh LOCAL observations.
+            # No automatic communication refresh occurs here.
+            next_beliefs = []
+
+            for propagated in propagated_beliefs:
+                updated = refresh_from_real_world(
+                    belief=propagated,
+                    information_state=None,
+                    apply_communication=False,
                 )
-            )
+                next_beliefs.append(
+                    updated
+                )
 
             terminal = float(
                 terminated
                 or truncated
             )
 
-            # -------------------------------------------------
-            # TIME COST
-            # -------------------------------------------------
-            #
-            # This is a task objective, not a safety heuristic.
-            #
-            # The agent is rewarded for successful completion
-            # and penalized for collision, but among equally
-            # successful choices it should prefer less delay.
-            # -------------------------------------------------
-
-            wait_reward = (
-                WAIT_TIME_COST
-            )
-
             normalized_reward = (
-                wait_reward
+                WAIT_TIME_COST
                 / REWARD_SCALE
             )
 
             for (
-                left_known,
-                right_known,
-            ) in INFORMATION_CASES:
-
-                current_knowledge = (
-                    make_knowledge_state(
-                        true_state=
-                            current_true_state,
-
-                        left_known=
-                            left_known,
-
-                        right_known=
-                            right_known,
-                    )
-                )
-
-                next_knowledge = (
-                    make_knowledge_state(
-                        true_state=
-                            next_true_state,
-
-                        left_known=
-                            left_known,
-
-                        right_known=
-                            right_known,
-                    )
-                )
-
-                state_delta = (
-                    make_state_delta(
-                        current_knowledge=
-                            current_knowledge,
-
-                        next_knowledge=
-                            next_knowledge,
-                    )
-                )
-
-                model_input = (
+                current_belief,
+                next_belief,
+            ) in zip(
+                current_beliefs,
+                next_beliefs,
+            ):
+                inputs.append(
                     make_model_input(
                         knowledge_state=
-                            current_knowledge,
-
+                            current_belief,
                         action=
                             WAIT,
                     )
                 )
 
-                inputs.append(
-                    model_input
-                )
-
                 state_deltas.append(
-                    state_delta
+                    make_state_delta(
+                        current_knowledge=
+                            current_belief,
+                        next_knowledge=
+                            next_belief,
+                    )
                 )
 
                 rewards.append(
                     normalized_reward
                 )
-
                 terminals.append(
                     terminal
                 )
 
+            beliefs = next_beliefs
             physical_waits += 1
-
             waits_completed += 1
 
             if (
                 terminated
                 or truncated
             ):
-
                 break
 
         if (
             (episode + 1)
-            % 500
-            == 0
+            % 100 == 0
         ):
-
             print(
                 f"Episodes collected: "
-                f"{episode + 1}/{episodes}"
+                f"{episode + 1}/{episodes}",
+                flush=True,
             )
 
     env.close()
@@ -758,51 +1915,79 @@ def collect_dataset(
     print(
         "\nDataset complete."
     )
-
     print(
         "Physical WAIT transitions:",
         physical_waits,
     )
-
     print(
         "Physical TURN attempts:",
         physical_turns,
     )
-
     print(
         "Successful turns:",
         successful_turns,
     )
-
     print(
         "Collisions:",
         collisions,
     )
 
     if physical_turns > 0:
-
         print(
             "Turn success rate:",
-            (
-                f"{100.0 * successful_turns / physical_turns:.2f}%"
-            ),
+            f"{100.0 * successful_turns / physical_turns:.2f}%",
         )
-
         print(
             "Turn collision rate:",
-            (
-                f"{100.0 * collisions / physical_turns:.2f}%"
-            ),
+            f"{100.0 * collisions / physical_turns:.2f}%",
         )
 
     print(
-        "WAIT task reward:",
+        "\nScenario coverage:"
+    )
+    print(
+        "  LEFT partial:",
+        partial_left_count,
+    )
+    print(
+        "  LEFT full:",
+        full_left_count,
+    )
+    print(
+        "  RIGHT partial:",
+        partial_right_count,
+    )
+    print(
+        "  RIGHT full:",
+        full_right_count,
+    )
+    print(
+        "  constant behavior:",
+        behavior_counts[
+            "constant"
+        ],
+    )
+    print(
+        "  accelerate behavior:",
+        behavior_counts[
+            "accelerate"
+        ],
+    )
+    print(
+        "  decelerate behavior:",
+        behavior_counts[
+            "decelerate"
+        ],
+    )
+    print(
+        "\nWAIT task reward:",
         WAIT_TIME_COST,
     )
-
     print(
         "Total training examples:",
-        len(inputs),
+        len(
+            inputs
+        ),
     )
 
     return (
@@ -819,22 +2004,17 @@ def collect_dataset(
 
 class DrivingWorldModel(nn.Module):
     """
-    Learned driving world model.
+    Learned world model.
 
     Input:
-        current knowledge state
+        ego knowledge state
         +
-        driving action
+        WAIT/TURN action
 
-    Outputs:
-        physical state delta
-        bounded normalized reward
+    Output:
+        continuous physical-state delta
+        normalized reward
         terminal logit
-
-    Reward is explicitly bounded to [-1, 1] with tanh.
-
-    Therefore after multiplying by REWARD_SCALE, the model can
-    never invent rewards outside [-100, 100].
     """
 
     def __init__(self):
@@ -902,8 +2082,7 @@ class DrivingWorldModel(nn.Module):
             )
         )
 
-        # CRITICAL:
-        # reward prediction cannot leave [-1, 1].
+        # Keep normalized reward in [-1, 1].
         predicted_reward = torch.tanh(
             self.reward_head(
                 hidden
@@ -924,7 +2103,7 @@ class DrivingWorldModel(nn.Module):
 
 
 # ============================================================
-# DATA SPLIT
+# TRAIN / VALIDATION SPLIT
 # ============================================================
 
 def split_indices(
@@ -977,7 +2156,9 @@ def train_model(
         train_indices,
         validation_indices,
     ) = split_indices(
-        len(inputs),
+        len(
+            inputs
+        ),
         seed,
     )
 
@@ -1078,7 +2259,8 @@ def train_model(
             len(
                 train_terminal_values
             )
-            - train_terminal_values.sum()
+            -
+            train_terminal_values.sum()
         ),
         1.0,
     )
@@ -1110,13 +2292,27 @@ def train_model(
     )
 
     print(
+        "State size:",
+        STATE_SIZE,
+    )
+
+    print(
+        "Model input size:",
+        MODEL_INPUT_SIZE,
+    )
+
+    print(
         "Training samples:",
-        len(train_dataset),
+        len(
+            train_dataset
+        ),
     )
 
     print(
         "Validation samples:",
-        len(validation_dataset),
+        len(
+            validation_dataset
+        ),
     )
 
     print(
@@ -1159,13 +2355,7 @@ def train_model(
                 input_batch
             )
 
-            # ------------------------------------------------
-            # DELTA LOSS
-            # ------------------------------------------------
-            #
-            # Dynamics matter only for nonterminal transitions.
-            # ------------------------------------------------
-
+            # Dynamics matter only for WAIT/nonterminal data.
             nonterminal_mask = (
                 1.0
                 - terminal_batch
@@ -1195,10 +2385,6 @@ def train_model(
                 )
             )
 
-            # ------------------------------------------------
-            # REWARD LOSS
-            # ------------------------------------------------
-
             reward_loss = (
                 reward_loss_function(
                     predicted_reward,
@@ -1206,20 +2392,12 @@ def train_model(
                 )
             )
 
-            # ------------------------------------------------
-            # TERMINAL LOSS
-            # ------------------------------------------------
-
             terminal_loss = (
                 terminal_loss_function(
                     predicted_terminal_logit,
                     terminal_batch,
                 )
             )
-
-            # ------------------------------------------------
-            # TOTAL
-            # ------------------------------------------------
 
             loss = (
                 delta_loss
@@ -1304,7 +2482,10 @@ def train_model(
                 )
 
                 nonterminal = (
-                    terminal_batch[:, 0]
+                    terminal_batch[
+                        :,
+                        0
+                    ]
                     < 0.5
                 )
 
@@ -1411,10 +2592,6 @@ def train_model(
                 f"{terminal_accuracy:.2%}"
             )
 
-    # ========================================================
-    # SAVE
-    # ========================================================
-
     directory = os.path.dirname(
         model_path
     )
@@ -1452,8 +2629,8 @@ def evaluate_information_levels(
 
     names = (
         "NONE",
-        "LEFT ONLY",
-        "RIGHT ONLY",
+        "LEFT",
+        "RIGHT",
         "BOTH",
     )
 
@@ -1464,7 +2641,7 @@ def evaluate_information_levels(
     )
 
     print(
-        "REWARD ERROR BY INFORMATION LEVEL"
+        "ERROR BY INFORMATION CONDITION"
     )
 
     print(
@@ -1479,7 +2656,9 @@ def evaluate_information_levels(
 
             indices = np.arange(
                 offset,
-                len(inputs),
+                len(
+                    inputs
+                ),
                 4,
             )
 
@@ -1552,7 +2731,7 @@ def evaluate_information_levels(
             )
 
             print(
-                f"{name:<12} | "
+                f"{name:<8} | "
                 f"reward_mse="
                 f"{reward_mse:.6f} | "
                 f"terminal_acc="
@@ -1581,11 +2760,15 @@ def show_examples(
 
     sample_count = min(
         examples,
-        len(inputs),
+        len(
+            inputs
+        ),
     )
 
     indices = rng.choice(
-        len(inputs),
+        len(
+            inputs
+        ),
         size=sample_count,
         replace=False,
     )
@@ -1721,45 +2904,111 @@ def show_examples(
             )
 
             print(
-                "Knowledge:"
+                (
+                    "LEFT: "
+                    f"occ={knowledge_state[LEFT_OCCLUSION]:.1f}, "
+                    f"visible={int(knowledge_state[LEFT_VISIBLE])}, "
+                    f"state_known={int(knowledge_state[LEFT_STATE_KNOWN])}, "
+                    f"state_age={knowledge_state[LEFT_STATE_AGE] * AGE_SCALE:.0f}, "
+                    f"behavior_known="
+                    f"{int(knowledge_state[LEFT_BEHAVIOR_KNOWN])}, "
+                    f"behavior_age={knowledge_state[LEFT_BEHAVIOR_AGE] * AGE_SCALE:.0f}"
+                )
             )
 
             if (
-                knowledge_state[3]
+                knowledge_state[
+                    LEFT_STATE_KNOWN
+                ]
                 >= 0.5
             ):
 
                 print(
                     (
-                        "  LEFT:  "
-                        f"x={knowledge_state[4] * 100:.2f}, "
-                        f"v={knowledge_state[5] * 15:.2f}"
+                        "  x="
+                        f"{knowledge_state[LEFT_X] * 100:.2f}, "
+                        "v="
+                        f"{knowledge_state[LEFT_SPEED] * 15:.2f}"
                     )
-                )
-
-            else:
-
-                print(
-                    "  LEFT:  UNKNOWN"
                 )
 
             if (
-                knowledge_state[6]
+                knowledge_state[
+                    LEFT_BEHAVIOR_KNOWN
+                ]
+                >= 0.5
+            ):
+
+                behavior_value = int(
+                    round(
+                        float(
+                            knowledge_state[
+                                LEFT_BEHAVIOR
+                            ]
+                        )
+                    )
+                )
+
+                print(
+                    "  behavior=",
+                    VALUE_TO_BEHAVIOR.get(
+                        behavior_value,
+                        "unknown",
+                    ),
+                )
+
+            print(
+                (
+                    "RIGHT: "
+                    f"occ={knowledge_state[RIGHT_OCCLUSION]:.1f}, "
+                    f"visible={int(knowledge_state[RIGHT_VISIBLE])}, "
+                    f"state_known={int(knowledge_state[RIGHT_STATE_KNOWN])}, "
+                    f"state_age={knowledge_state[RIGHT_STATE_AGE] * AGE_SCALE:.0f}, "
+                    f"behavior_known="
+                    f"{int(knowledge_state[RIGHT_BEHAVIOR_KNOWN])}, "
+                    f"behavior_age={knowledge_state[RIGHT_BEHAVIOR_AGE] * AGE_SCALE:.0f}"
+                )
+            )
+
+            if (
+                knowledge_state[
+                    RIGHT_STATE_KNOWN
+                ]
                 >= 0.5
             ):
 
                 print(
                     (
-                        "  RIGHT: "
-                        f"x={knowledge_state[7] * 100:.2f}, "
-                        f"v={knowledge_state[8] * 15:.2f}"
+                        "  x="
+                        f"{knowledge_state[RIGHT_X] * 100:.2f}, "
+                        "v="
+                        f"{knowledge_state[RIGHT_SPEED] * 15:.2f}"
                     )
                 )
 
-            else:
+            if (
+                knowledge_state[
+                    RIGHT_BEHAVIOR_KNOWN
+                ]
+                >= 0.5
+            ):
+
+                behavior_value = int(
+                    round(
+                        float(
+                            knowledge_state[
+                                RIGHT_BEHAVIOR
+                            ]
+                        )
+                    )
+                )
 
                 print(
-                    "  RIGHT: UNKNOWN"
+                    "  behavior=",
+                    VALUE_TO_BEHAVIOR.get(
+                        behavior_value,
+                        "unknown",
+                    ),
                 )
 
             print(
@@ -1805,57 +3054,49 @@ def show_examples(
             ):
 
                 if (
-                    knowledge_state[3]
+                    knowledge_state[
+                        LEFT_STATE_KNOWN
+                    ]
                     >= 0.5
                 ):
 
                     print(
                         (
-                            "Actual next LEFT:  "
-                            f"x={actual_next_state[4] * 100:.2f}, "
-                            f"v={actual_next_state[5] * 15:.2f}"
+                            "Actual next LEFT: "
+                            f"x={actual_next_state[LEFT_X] * 100:.2f}, "
+                            f"v={actual_next_state[LEFT_SPEED] * 15:.2f}"
                         )
                     )
 
                     print(
                         (
-                            "Predicted next LEFT: "
-                            f"x={predicted_next_state[4] * 100:.2f}, "
-                            f"v={predicted_next_state[5] * 15:.2f}"
+                            "Pred next LEFT:   "
+                            f"x={predicted_next_state[LEFT_X] * 100:.2f}, "
+                            f"v={predicted_next_state[LEFT_SPEED] * 15:.2f}"
                         )
-                    )
-
-                else:
-
-                    print(
-                        "Next LEFT: UNKNOWN"
                     )
 
                 if (
-                    knowledge_state[6]
+                    knowledge_state[
+                        RIGHT_STATE_KNOWN
+                    ]
                     >= 0.5
                 ):
 
                     print(
                         (
-                            "Actual next RIGHT:  "
-                            f"x={actual_next_state[7] * 100:.2f}, "
-                            f"v={actual_next_state[8] * 15:.2f}"
+                            "Actual next RIGHT: "
+                            f"x={actual_next_state[RIGHT_X] * 100:.2f}, "
+                            f"v={actual_next_state[RIGHT_SPEED] * 15:.2f}"
                         )
                     )
 
                     print(
                         (
-                            "Predicted next RIGHT: "
-                            f"x={predicted_next_state[7] * 100:.2f}, "
-                            f"v={predicted_next_state[8] * 15:.2f}"
+                            "Pred next RIGHT:   "
+                            f"x={predicted_next_state[RIGHT_X] * 100:.2f}, "
+                            f"v={predicted_next_state[RIGHT_SPEED] * 15:.2f}"
                         )
-                    )
-
-                else:
-
-                    print(
-                        "Next RIGHT: UNKNOWN"
                     )
 
 
@@ -1895,7 +3136,7 @@ def main():
         "--model",
         default=(
             "models/"
-            "driving_world_model.pt"
+            "driving_world_model_mixed.pt"
         ),
     )
 
@@ -1920,7 +3161,9 @@ def main():
             args.seed,
     )
 
-    if len(inputs) == 0:
+    if len(
+        inputs
+    ) == 0:
 
         raise RuntimeError(
             "No training examples collected."

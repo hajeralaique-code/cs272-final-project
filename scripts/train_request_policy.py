@@ -23,19 +23,56 @@ sys.path.insert(
     str(Path(__file__).resolve().parent),
 )
 
-from train_world_model import (
-    AcceleratingWorldModelEnv,
-    execute_complete_turn,
+from envs.intersection_env import (
+    OccludedIntersectionEnv,
 )
 
 from train_driving_world_model import (
     DrivingWorldModel,
+
     WAIT,
     TURN,
+
     REWARD_SCALE,
     WAIT_TIME_COST,
+
+    AGE_SCALE,
+    STATE_SIZE,
+
+    EGO_SPEED,
+    EGO_X,
+    EGO_Y,
+
+    LEFT_OCCLUSION,
+    LEFT_VISIBLE,
+    LEFT_STATE_KNOWN,
+    LEFT_X,
+    LEFT_SPEED,
+    LEFT_STATE_AGE,
+    LEFT_BEHAVIOR_KNOWN,
+    LEFT_BEHAVIOR,
+    LEFT_BEHAVIOR_AGE,
+
+    RIGHT_OCCLUSION,
+    RIGHT_VISIBLE,
+    RIGHT_STATE_KNOWN,
+    RIGHT_X,
+    RIGHT_SPEED,
+    RIGHT_STATE_AGE,
+    RIGHT_BEHAVIOR_KNOWN,
+    RIGHT_BEHAVIOR,
+    RIGHT_BEHAVIOR_AGE,
+
+    BEHAVIOR_TO_VALUE,
+
+    normalize_x,
+    normalize_speed,
+    normalize_ego_y,
+
     make_model_input,
     apply_state_delta,
+
+    execute_complete_turn,
 )
 
 
@@ -56,18 +93,33 @@ class RequestPolicyEnv(gym.Env):
         frozen learned world model + MPC
         chooses WAIT / TURN
 
-    Full obstruction:
-        LEFT and RIGHT are initially UNKNOWN.
+    Local sensing:
+        traffic state is available only when genuinely visible.
 
     Communication:
-        requesting a vehicle reveals its current
-        position and speed.
+        partial occlusion request:
+            behavior message
 
-    No TTC.
-    No safe-distance rule.
-    No forced communication.
-    No forced turn.
-    No "request both" rule.
+        full occlusion request:
+            x + speed message
+
+    Belief:
+        persistent
+        age-aware
+        propagated through learned world model
+
+    IMPORTANT:
+
+        PPO is NOT told when to request.
+
+        There is no:
+            if hidden -> request
+            if old -> request
+            TTC rule
+            safe-distance threshold
+            forced request
+            forced turn
+            REQUEST_BOTH action
     """
 
     metadata = {
@@ -82,9 +134,14 @@ class RequestPolicyEnv(gym.Env):
     REQUEST_RIGHT = 2
 
     REQUEST_NAMES = {
-        0: "NONE",
-        1: "REQUEST_LEFT",
-        2: "REQUEST_RIGHT",
+        REQUEST_NONE:
+            "NONE",
+
+        REQUEST_LEFT:
+            "REQUEST_LEFT",
+
+        REQUEST_RIGHT:
+            "REQUEST_RIGHT",
     }
 
     def __init__(
@@ -92,7 +149,7 @@ class RequestPolicyEnv(gym.Env):
         world_model_path,
         communication_cost=0.20,
         planning_horizon=6,
-        gamma=0.99,
+        planner_gamma=0.99,
         max_decisions=30,
         success_reward=100.0,
         collision_penalty=100.0,
@@ -105,10 +162,10 @@ class RequestPolicyEnv(gym.Env):
         self.render_mode = render_mode
 
         # ====================================================
-        # REAL HIGHWAYENV
+        # REAL ENVIRONMENT
         # ====================================================
 
-        self.sim = AcceleratingWorldModelEnv(
+        self.sim = OccludedIntersectionEnv(
             render_mode=render_mode
         )
 
@@ -122,16 +179,21 @@ class RequestPolicyEnv(gym.Env):
 
         self.world_model = DrivingWorldModel()
 
+        state_dict = torch.load(
+            world_model_path,
+            map_location="cpu",
+        )
+
         self.world_model.load_state_dict(
-            torch.load(
-                world_model_path,
-                map_location="cpu",
-            )
+            state_dict
         )
 
         self.world_model.eval()
 
-        for parameter in self.world_model.parameters():
+        for parameter in (
+            self.world_model.parameters()
+        ):
+
             parameter.requires_grad = False
 
         # ====================================================
@@ -146,8 +208,8 @@ class RequestPolicyEnv(gym.Env):
             planning_horizon
         )
 
-        self.gamma = float(
-            gamma
+        self.planner_gamma = float(
+            planner_gamma
         )
 
         self.max_decisions = int(
@@ -167,7 +229,7 @@ class RequestPolicyEnv(gym.Env):
         )
 
         # ====================================================
-        # PPO ACTIONS
+        # PPO ACTION SPACE
         # ====================================================
 
         self.action_space = spaces.Discrete(
@@ -178,34 +240,36 @@ class RequestPolicyEnv(gym.Env):
         # PPO OBSERVATION
         # ====================================================
         #
-        # 0  ego speed
+        # PPO receives the CURRENT EGO BELIEF, not hidden truth.
         #
-        # 1  left known
-        # 2  left believed x
-        # 3  left believed speed
-        # 4  left information age
+        # 21 values:
+        #     complete age-aware belief
         #
-        # 5  right known
-        # 6  right believed x
-        # 7  right believed speed
-        # 8  right information age
+        # + 1:
+        #     previous request
         #
-        # 9  previous request
+        # + 3 planner features:
+        #     best predicted return
+        #     TURN-NOW reward
+        #     best wait count
         #
-        # 10 planner best predicted return
-        # 11 TURN-NOW predicted reward
-        # 12 planner best wait count
+        # Total = 25
         #
-        # Planner features use ONLY the ego's current belief
-        # and the learned world model.
-        #
-        # Hidden true traffic is NOT exposed to PPO.
+        # Planner features are calculated only from the
+        # current belief + learned world model.
         # ====================================================
+
+        self.PPO_OBSERVATION_SIZE = (
+            STATE_SIZE
+            + 4
+        )
 
         self.observation_space = spaces.Box(
             low=-np.inf,
             high=np.inf,
-            shape=(13,),
+            shape=(
+                self.PPO_OBSERVATION_SIZE,
+            ),
             dtype=np.float32,
         )
 
@@ -213,17 +277,10 @@ class RequestPolicyEnv(gym.Env):
         # BELIEF
         # ====================================================
 
-        self.left_known = False
-        self.right_known = False
-
-        self.left_belief_x = 0.0
-        self.left_belief_speed = 0.0
-
-        self.right_belief_x = 0.0
-        self.right_belief_speed = 0.0
-
-        self.left_age = 0
-        self.right_age = 0
+        self.belief = np.zeros(
+            STATE_SIZE,
+            dtype=np.float32,
+        )
 
         self.previous_request = (
             self.REQUEST_NONE
@@ -234,67 +291,261 @@ class RequestPolicyEnv(gym.Env):
         # ====================================================
 
         self.requests = 0
+
         self.initial_requests = 0
+
         self.refresh_requests = 0
+
         self.none_actions = 0
 
+        self.left_requests = 0
+
+        self.right_requests = 0
+
         self.waits = 0
+
         self.decisions = 0
 
         self.total_communication_cost = 0.0
 
+        self.total_message_units = 0.0
+
+        self.total_episode_reward = 0.0
+
+
     # ========================================================
-    # CURRENT KNOWLEDGE STATE
+    # LOCAL BELIEF UPDATE
     # ========================================================
 
-    def _planner_state(self):
+    def _fuse_local_observation(self):
+        """
+        Fuse legitimate current sensor information.
+
+        This does NOT use hidden traffic except through the
+        environment's visibility determination.
+
+        If a traffic vehicle is visible:
+            fresh x/speed measurement
+            state age -> 0
+
+        If hidden:
+            old belief is retained.
+
+        Local sensing does NOT reveal behavior.
+        """
 
         ego = self.sim.controlled_vehicles[0]
 
-        return np.asarray(
-            [
-                ego.speed / 10.0,
-                ego.position[0] / 100.0,
-                ego.position[1] / 120.0,
-
-                float(
-                    self.left_known
-                ),
-
-                (
-                    self.left_belief_x
-                    / 100.0
-                    if self.left_known
-                    else 0.0
-                ),
-
-                (
-                    self.left_belief_speed
-                    / 15.0
-                    if self.left_known
-                    else 0.0
-                ),
-
-                float(
-                    self.right_known
-                ),
-
-                (
-                    self.right_belief_x
-                    / 100.0
-                    if self.right_known
-                    else 0.0
-                ),
-
-                (
-                    self.right_belief_speed
-                    / 15.0
-                    if self.right_known
-                    else 0.0
-                ),
-            ],
-            dtype=np.float32,
+        left_true = (
+            self.sim.get_true_traffic_state(
+                "left"
+            )
         )
+
+        right_true = (
+            self.sim.get_true_traffic_state(
+                "right"
+            )
+        )
+
+        # ====================================================
+        # EGO STATE
+        # ====================================================
+
+        self.belief[
+            EGO_SPEED
+        ] = normalize_speed(
+            ego.speed
+        )
+
+        self.belief[
+            EGO_X
+        ] = normalize_x(
+            ego.position[0]
+        )
+
+        self.belief[
+            EGO_Y
+        ] = normalize_ego_y(
+            ego.position[1]
+        )
+
+        # ====================================================
+        # OCCLUSION
+        # ====================================================
+
+        self.belief[
+            LEFT_OCCLUSION
+        ] = self.sim.get_occlusion_level(
+            "left"
+        )
+
+        self.belief[
+            RIGHT_OCCLUSION
+        ] = self.sim.get_occlusion_level(
+            "right"
+        )
+
+        # ====================================================
+        # VISIBILITY
+        # ====================================================
+
+        left_visible = bool(
+            left_true[
+                "visible"
+            ]
+        )
+
+        right_visible = bool(
+            right_true[
+                "visible"
+            ]
+        )
+
+        self.belief[
+            LEFT_VISIBLE
+        ] = float(
+            left_visible
+        )
+
+        self.belief[
+            RIGHT_VISIBLE
+        ] = float(
+            right_visible
+        )
+
+        # ====================================================
+        # LEFT LOCAL MEASUREMENT
+        # ====================================================
+
+        if left_visible:
+
+            self.belief[
+                LEFT_STATE_KNOWN
+            ] = 1.0
+
+            self.belief[
+                LEFT_X
+            ] = normalize_x(
+                left_true[
+                    "position"
+                ]
+            )
+
+            self.belief[
+                LEFT_SPEED
+            ] = normalize_speed(
+                left_true[
+                    "speed"
+                ]
+            )
+
+            self.belief[
+                LEFT_STATE_AGE
+            ] = 0.0
+
+        # ====================================================
+        # RIGHT LOCAL MEASUREMENT
+        # ====================================================
+
+        if right_visible:
+
+            self.belief[
+                RIGHT_STATE_KNOWN
+            ] = 1.0
+
+            self.belief[
+                RIGHT_X
+            ] = normalize_x(
+                right_true[
+                    "position"
+                ]
+            )
+
+            self.belief[
+                RIGHT_SPEED
+            ] = normalize_speed(
+                right_true[
+                    "speed"
+                ]
+            )
+
+            self.belief[
+                RIGHT_STATE_AGE
+            ] = 0.0
+
+        # ====================================================
+        # CLEAN UNKNOWN VALUES
+        # ====================================================
+
+        if (
+            self.belief[
+                LEFT_STATE_KNOWN
+            ]
+            < 0.5
+        ):
+
+            self.belief[
+                LEFT_X
+            ] = 0.0
+
+            self.belief[
+                LEFT_SPEED
+            ] = 0.0
+
+            self.belief[
+                LEFT_STATE_AGE
+            ] = 0.0
+
+        if (
+            self.belief[
+                RIGHT_STATE_KNOWN
+            ]
+            < 0.5
+        ):
+
+            self.belief[
+                RIGHT_X
+            ] = 0.0
+
+            self.belief[
+                RIGHT_SPEED
+            ] = 0.0
+
+            self.belief[
+                RIGHT_STATE_AGE
+            ] = 0.0
+
+        if (
+            self.belief[
+                LEFT_BEHAVIOR_KNOWN
+            ]
+            < 0.5
+        ):
+
+            self.belief[
+                LEFT_BEHAVIOR
+            ] = 0.0
+
+            self.belief[
+                LEFT_BEHAVIOR_AGE
+            ] = 0.0
+
+        if (
+            self.belief[
+                RIGHT_BEHAVIOR_KNOWN
+            ]
+            < 0.5
+        ):
+
+            self.belief[
+                RIGHT_BEHAVIOR
+            ] = 0.0
+
+            self.belief[
+                RIGHT_BEHAVIOR_AGE
+            ] = 0.0
+
 
     # ========================================================
     # WORLD MODEL STEP
@@ -307,14 +558,19 @@ class RequestPolicyEnv(gym.Env):
     ):
 
         model_input = make_model_input(
-            knowledge_state=knowledge_state,
-            action=action,
+            knowledge_state=
+                knowledge_state,
+
+            action=
+                action,
         )
 
         tensor = torch.tensor(
             model_input,
             dtype=torch.float32,
-        ).unsqueeze(0)
+        ).unsqueeze(
+            0
+        )
 
         with torch.no_grad():
 
@@ -327,14 +583,21 @@ class RequestPolicyEnv(gym.Env):
             )
 
         predicted_delta = (
-            predicted_delta[0]
+            predicted_delta[
+                0
+            ]
             .cpu()
             .numpy()
         )
 
-        next_state = apply_state_delta(
-            knowledge_state=knowledge_state,
-            predicted_delta=predicted_delta,
+        next_state = (
+            apply_state_delta(
+                knowledge_state=
+                    knowledge_state,
+
+                predicted_delta=
+                    predicted_delta,
+            )
         )
 
         predicted_reward = float(
@@ -359,6 +622,7 @@ class RequestPolicyEnv(gym.Env):
             terminal_probability,
         )
 
+
     # ========================================================
     # MPC PLAN EVALUATION
     # ========================================================
@@ -375,10 +639,11 @@ class RequestPolicyEnv(gym.Env):
         ).copy()
 
         total_return = 0.0
+
         discount = 1.0
 
         # ====================================================
-        # IMAGINED WAITS
+        # IMAGINED WAIT STEPS
         # ====================================================
 
         for _ in range(
@@ -386,15 +651,18 @@ class RequestPolicyEnv(gym.Env):
         ):
 
             (
-                next_state,
+                state,
                 _predicted_wait_reward,
                 _,
             ) = self._predict_step(
-                knowledge_state=state,
-                action=WAIT,
+                knowledge_state=
+                    state,
+
+                action=
+                    WAIT,
             )
 
-            # WAIT_TIME_COST is the task-level time cost.
+            # Known task-level time cost.
             wait_reward = (
                 WAIT_TIME_COST
                 / REWARD_SCALE
@@ -405,9 +673,9 @@ class RequestPolicyEnv(gym.Env):
                 * wait_reward
             )
 
-            discount *= self.gamma
-
-            state = next_state
+            discount *= (
+                self.planner_gamma
+            )
 
         # ====================================================
         # IMAGINED TURN
@@ -418,8 +686,11 @@ class RequestPolicyEnv(gym.Env):
             turn_reward,
             terminal_probability,
         ) = self._predict_step(
-            knowledge_state=state,
-            action=TURN,
+            knowledge_state=
+                state,
+
+            action=
+                TURN,
         )
 
         total_return += (
@@ -429,7 +700,9 @@ class RequestPolicyEnv(gym.Env):
 
         return {
             "waits":
-                waits_before_turn,
+                int(
+                    waits_before_turn
+                ),
 
             "return":
                 float(
@@ -447,15 +720,12 @@ class RequestPolicyEnv(gym.Env):
                 ),
         }
 
+
     # ========================================================
     # MPC CHOOSE WAIT / TURN
     # ========================================================
 
     def _choose_drive_action(self):
-
-        current_state = (
-            self._planner_state()
-        )
 
         candidates = []
 
@@ -463,9 +733,14 @@ class RequestPolicyEnv(gym.Env):
             self.planning_horizon + 1
         ):
 
-            candidate = self._evaluate_plan(
-                initial_state=current_state,
-                waits_before_turn=waits,
+            candidate = (
+                self._evaluate_plan(
+                    initial_state=
+                        self.belief,
+
+                    waits_before_turn=
+                        waits,
+                )
             )
 
             candidates.append(
@@ -475,7 +750,9 @@ class RequestPolicyEnv(gym.Env):
         best_candidate = max(
             candidates,
             key=lambda item:
-                item["return"],
+                item[
+                    "return"
+                ],
         )
 
         if (
@@ -497,50 +774,20 @@ class RequestPolicyEnv(gym.Env):
             candidates,
         )
 
+
     # ========================================================
     # PPO OBSERVATION
     # ========================================================
 
     def _get_observation(self):
+        """
+        PPO sees:
+            current ego belief
+            previous request
+            learned planner features
 
-        ego = self.sim.controlled_vehicles[0]
-
-        max_age = 10.0
-
-        left_age_normalized = (
-            min(
-                float(self.left_age),
-                max_age,
-            )
-            / max_age
-            if self.left_known
-            else 1.0
-        )
-
-        right_age_normalized = (
-            min(
-                float(self.right_age),
-                max_age,
-            )
-            / max_age
-            if self.right_known
-            else 1.0
-        )
-
-        # ====================================================
-        # CURRENT WORLD-MODEL / MPC INFORMATION
-        # ====================================================
-        #
-        # This planner calculation uses ONLY the current
-        # belief.
-        #
-        # Unknown traffic remains unknown.
-        # No hidden true traffic is accessed here.
-        # ====================================================
-
-        current_state = (
-            self._planner_state()
-        )
+        Hidden truth is NOT included.
+        """
 
         candidates = []
 
@@ -548,9 +795,14 @@ class RequestPolicyEnv(gym.Env):
             self.planning_horizon + 1
         ):
 
-            candidate = self._evaluate_plan(
-                initial_state=current_state,
-                waits_before_turn=waits,
+            candidate = (
+                self._evaluate_plan(
+                    initial_state=
+                        self.belief,
+
+                    waits_before_turn=
+                        waits,
+                )
             )
 
             candidates.append(
@@ -560,12 +812,15 @@ class RequestPolicyEnv(gym.Env):
         best_candidate = max(
             candidates,
             key=lambda item:
-                item["return"],
+                item[
+                    "return"
+                ],
         )
 
-        # Candidate 0 is always TURN NOW.
         turn_now_candidate = (
-            candidates[0]
+            candidates[
+                0
+            ]
         )
 
         planner_best_return = float(
@@ -595,66 +850,33 @@ class RequestPolicyEnv(gym.Env):
             )
         )
 
-        return np.asarray(
-            [
-                # EGO
-                ego.speed / 10.0,
-
-                # LEFT
-                float(
-                    self.left_known
-                ),
-
-                (
-                    self.left_belief_x
-                    / 100.0
-                    if self.left_known
-                    else 0.0
-                ),
-
-                (
-                    self.left_belief_speed
-                    / 15.0
-                    if self.left_known
-                    else 0.0
-                ),
-
-                left_age_normalized,
-
-                # RIGHT
-                float(
-                    self.right_known
-                ),
-
-                (
-                    self.right_belief_x
-                    / 100.0
-                    if self.right_known
-                    else 0.0
-                ),
-
-                (
-                    self.right_belief_speed
-                    / 15.0
-                    if self.right_known
-                    else 0.0
-                ),
-
-                right_age_normalized,
-
-                # PREVIOUS REQUEST
-                float(
-                    self.previous_request
-                )
-                / 2.0,
-
-                # LEARNED PLANNER FEATURES
-                planner_best_return,
-                turn_now_reward,
-                planner_best_waits,
-            ],
-            dtype=np.float32,
+        previous_request_normalized = (
+            float(
+                self.previous_request
+            )
+            / 2.0
         )
+
+        return np.concatenate(
+            [
+                self.belief.astype(
+                    np.float32
+                ),
+
+                np.asarray(
+                    [
+                        previous_request_normalized,
+                        planner_best_return,
+                        turn_now_reward,
+                        planner_best_waits,
+                    ],
+                    dtype=np.float32,
+                ),
+            ]
+        ).astype(
+            np.float32
+        )
+
 
     # ========================================================
     # COMMUNICATION
@@ -664,14 +886,36 @@ class RequestPolicyEnv(gym.Env):
         self,
         request_action,
     ):
+        """
+        Apply the PPO communication action.
+
+        PPO decides ONLY:
+            NONE
+            LEFT
+            RIGHT
+
+        The ENVIRONMENT determines the truthful reply.
+
+        partial occlusion:
+            behavior
+
+        full occlusion:
+            position + speed
+        """
 
         request_action = int(
             request_action
         )
 
         request_cost = 0.0
+
         received = None
+
         request_type = "NONE"
+
+        message_type = "none"
+
+        side = None
 
         # ====================================================
         # NONE
@@ -693,41 +937,9 @@ class RequestPolicyEnv(gym.Env):
             == self.REQUEST_LEFT
         ):
 
-            was_known = (
-                self.left_known
-            )
+            side = "left"
 
-            self.left_belief_x = float(
-                self.sim.left_traffic.position[0]
-            )
-
-            self.left_belief_speed = float(
-                self.sim.left_traffic.speed
-            )
-
-            self.left_known = True
-            self.left_age = 0
-
-            self.requests += 1
-
-            request_cost = (
-                self.communication_cost
-            )
-
-            received = (
-                self.left_belief_x,
-                self.left_belief_speed,
-            )
-
-            if was_known:
-
-                self.refresh_requests += 1
-                request_type = "REFRESH_LEFT"
-
-            else:
-
-                self.initial_requests += 1
-                request_type = "INITIAL_LEFT"
+            self.left_requests += 1
 
         # ====================================================
         # RIGHT
@@ -738,55 +950,349 @@ class RequestPolicyEnv(gym.Env):
             == self.REQUEST_RIGHT
         ):
 
-            was_known = (
-                self.right_known
+            side = "right"
+
+            self.right_requests += 1
+
+        else:
+
+            raise ValueError(
+                f"Invalid request action: "
+                f"{request_action}"
             )
 
-            self.right_belief_x = float(
-                self.sim.right_traffic.position[0]
+        # ====================================================
+        # ACTUAL REQUEST
+        # ====================================================
+
+        if side is not None:
+
+            message = (
+                self.sim.get_communication_message(
+                    side
+                )
             )
 
-            self.right_belief_speed = float(
-                self.sim.right_traffic.speed
+            message_type = (
+                message[
+                    "message_type"
+                ]
             )
 
-            self.right_known = True
-            self.right_age = 0
-
-            self.requests += 1
+            # Message cost multiplier comes from the
+            # communication environment.
+            message_units = float(
+                self.sim.get_message_cost_multiplier(
+                    side
+                )
+            )
 
             request_cost = (
                 self.communication_cost
+                * message_units
             )
 
-            received = (
-                self.right_belief_x,
-                self.right_belief_speed,
+            self.total_message_units += (
+                message_units
             )
 
-            if was_known:
+            self.total_communication_cost += (
+                request_cost
+            )
 
-                self.refresh_requests += 1
-                request_type = "REFRESH_RIGHT"
+            self.requests += 1
+
+            # =================================================
+            # LEFT MESSAGE
+            # =================================================
+
+            if side == "left":
+
+                state_was_known = bool(
+                    self.belief[
+                        LEFT_STATE_KNOWN
+                    ]
+                    >= 0.5
+                )
+
+                behavior_was_known = bool(
+                    self.belief[
+                        LEFT_BEHAVIOR_KNOWN
+                    ]
+                    >= 0.5
+                )
+
+                if (
+                    message_type
+                    == "full_state"
+                ):
+
+                    self.belief[
+                        LEFT_STATE_KNOWN
+                    ] = 1.0
+
+                    self.belief[
+                        LEFT_X
+                    ] = normalize_x(
+                        message[
+                            "position"
+                        ]
+                    )
+
+                    self.belief[
+                        LEFT_SPEED
+                    ] = normalize_speed(
+                        message[
+                            "speed"
+                        ]
+                    )
+
+                    self.belief[
+                        LEFT_STATE_AGE
+                    ] = 0.0
+
+                    received = {
+                        "message_type":
+                            "full_state",
+
+                        "position":
+                            float(
+                                message[
+                                    "position"
+                                ]
+                            ),
+
+                        "speed":
+                            float(
+                                message[
+                                    "speed"
+                                ]
+                            ),
+                    }
+
+                    if state_was_known:
+
+                        self.refresh_requests += 1
+
+                        request_type = (
+                            "REFRESH_LEFT_STATE"
+                        )
+
+                    else:
+
+                        self.initial_requests += 1
+
+                        request_type = (
+                            "INITIAL_LEFT_STATE"
+                        )
+
+                elif (
+                    message_type
+                    == "behavior"
+                ):
+
+                    self.belief[
+                        LEFT_BEHAVIOR_KNOWN
+                    ] = 1.0
+
+                    self.belief[
+                        LEFT_BEHAVIOR
+                    ] = float(
+                        BEHAVIOR_TO_VALUE[
+                            message[
+                                "behavior"
+                            ]
+                        ]
+                    )
+
+                    self.belief[
+                        LEFT_BEHAVIOR_AGE
+                    ] = 0.0
+
+                    received = {
+                        "message_type":
+                            "behavior",
+
+                        "behavior":
+                            message[
+                                "behavior"
+                            ],
+                    }
+
+                    if behavior_was_known:
+
+                        self.refresh_requests += 1
+
+                        request_type = (
+                            "REFRESH_LEFT_BEHAVIOR"
+                        )
+
+                    else:
+
+                        self.initial_requests += 1
+
+                        request_type = (
+                            "INITIAL_LEFT_BEHAVIOR"
+                        )
+
+                else:
+
+                    raise ValueError(
+                        "Unknown LEFT message type: "
+                        f"{message_type}"
+                    )
+
+            # =================================================
+            # RIGHT MESSAGE
+            # =================================================
 
             else:
 
-                self.initial_requests += 1
-                request_type = "INITIAL_RIGHT"
+                state_was_known = bool(
+                    self.belief[
+                        RIGHT_STATE_KNOWN
+                    ]
+                    >= 0.5
+                )
+
+                behavior_was_known = bool(
+                    self.belief[
+                        RIGHT_BEHAVIOR_KNOWN
+                    ]
+                    >= 0.5
+                )
+
+                if (
+                    message_type
+                    == "full_state"
+                ):
+
+                    self.belief[
+                        RIGHT_STATE_KNOWN
+                    ] = 1.0
+
+                    self.belief[
+                        RIGHT_X
+                    ] = normalize_x(
+                        message[
+                            "position"
+                        ]
+                    )
+
+                    self.belief[
+                        RIGHT_SPEED
+                    ] = normalize_speed(
+                        message[
+                            "speed"
+                        ]
+                    )
+
+                    self.belief[
+                        RIGHT_STATE_AGE
+                    ] = 0.0
+
+                    received = {
+                        "message_type":
+                            "full_state",
+
+                        "position":
+                            float(
+                                message[
+                                    "position"
+                                ]
+                            ),
+
+                        "speed":
+                            float(
+                                message[
+                                    "speed"
+                                ]
+                            ),
+                    }
+
+                    if state_was_known:
+
+                        self.refresh_requests += 1
+
+                        request_type = (
+                            "REFRESH_RIGHT_STATE"
+                        )
+
+                    else:
+
+                        self.initial_requests += 1
+
+                        request_type = (
+                            "INITIAL_RIGHT_STATE"
+                        )
+
+                elif (
+                    message_type
+                    == "behavior"
+                ):
+
+                    self.belief[
+                        RIGHT_BEHAVIOR_KNOWN
+                    ] = 1.0
+
+                    self.belief[
+                        RIGHT_BEHAVIOR
+                    ] = float(
+                        BEHAVIOR_TO_VALUE[
+                            message[
+                                "behavior"
+                            ]
+                        ]
+                    )
+
+                    self.belief[
+                        RIGHT_BEHAVIOR_AGE
+                    ] = 0.0
+
+                    received = {
+                        "message_type":
+                            "behavior",
+
+                        "behavior":
+                            message[
+                                "behavior"
+                            ],
+                    }
+
+                    if behavior_was_known:
+
+                        self.refresh_requests += 1
+
+                        request_type = (
+                            "REFRESH_RIGHT_BEHAVIOR"
+                        )
+
+                    else:
+
+                        self.initial_requests += 1
+
+                        request_type = (
+                            "INITIAL_RIGHT_BEHAVIOR"
+                        )
+
+                else:
+
+                    raise ValueError(
+                        "Unknown RIGHT message type: "
+                        f"{message_type}"
+                    )
 
         self.previous_request = (
             request_action
-        )
-
-        self.total_communication_cost += (
-            request_cost
         )
 
         return (
             request_cost,
             received,
             request_type,
+            message_type,
         )
+
 
     # ========================================================
     # ADVANCE BELIEF AFTER REAL WAIT
@@ -796,43 +1302,29 @@ class RequestPolicyEnv(gym.Env):
         self,
         belief_before_wait,
     ):
+        """
+        Propagate the belief using ONLY the learned world model.
+
+        Fresh local sensing is fused separately after the real
+        environment advances.
+        """
 
         (
             predicted_next_state,
             _,
             _,
         ) = self._predict_step(
-            knowledge_state=belief_before_wait,
-            action=WAIT,
+            knowledge_state=
+                belief_before_wait,
+
+            action=
+                WAIT,
         )
 
-        if self.left_known:
+        self.belief = (
+            predicted_next_state
+        )
 
-            self.left_belief_x = float(
-                predicted_next_state[4]
-                * 100.0
-            )
-
-            self.left_belief_speed = float(
-                predicted_next_state[5]
-                * 15.0
-            )
-
-            self.left_age += 1
-
-        if self.right_known:
-
-            self.right_belief_x = float(
-                predicted_next_state[7]
-                * 100.0
-            )
-
-            self.right_belief_speed = float(
-                predicted_next_state[8]
-                * 15.0
-            )
-
-            self.right_age += 1
 
     # ========================================================
     # RESET
@@ -853,37 +1345,53 @@ class RequestPolicyEnv(gym.Env):
             seed=seed
         )
 
-        # FULL OBSTRUCTION
-        self.left_known = False
-        self.right_known = False
+        # ====================================================
+        # EMPTY BELIEF
+        # ====================================================
 
-        self.left_belief_x = 0.0
-        self.left_belief_speed = 0.0
+        self.belief = np.zeros(
+            STATE_SIZE,
+            dtype=np.float32,
+        )
 
-        self.right_belief_x = 0.0
-        self.right_belief_speed = 0.0
-
-        self.left_age = 0
-        self.right_age = 0
+        # Fuse legitimate initial local observation.
+        self._fuse_local_observation()
 
         self.previous_request = (
             self.REQUEST_NONE
         )
 
+        # ====================================================
+        # METRICS
+        # ====================================================
+
         self.requests = 0
+
         self.initial_requests = 0
+
         self.refresh_requests = 0
+
         self.none_actions = 0
 
+        self.left_requests = 0
+
+        self.right_requests = 0
+
         self.waits = 0
+
         self.decisions = 0
 
         self.total_communication_cost = 0.0
+
+        self.total_message_units = 0.0
+
+        self.total_episode_reward = 0.0
 
         return (
             self._get_observation(),
             {},
         )
+
 
     # ========================================================
     # STEP
@@ -903,19 +1411,26 @@ class RequestPolicyEnv(gym.Env):
         self.decisions += 1
 
         # ====================================================
-        # 1. PPO REQUEST
+        # 1. FUSE CURRENT LOCAL SENSING
+        # ====================================================
+
+        self._fuse_local_observation()
+
+        # ====================================================
+        # 2. PPO REQUEST
         # ====================================================
 
         (
             request_cost,
             received,
             request_type,
+            message_type,
         ) = self._apply_request(
             action
         )
 
         # ====================================================
-        # 2. MPC DRIVING DECISION
+        # 3. RE-RUN MPC AFTER MESSAGE
         # ====================================================
 
         (
@@ -924,35 +1439,53 @@ class RequestPolicyEnv(gym.Env):
             candidates,
         ) = self._choose_drive_action()
 
-        # PPO reward starts with communication cost.
-        reward = -request_cost
+        # ====================================================
+        # PPO REWARD
+        # ====================================================
+        #
+        # Communication penalty is paid immediately.
+        #
+        # There is NO manually assigned reward saying:
+        #     requesting while hidden is good
+        #     requesting while visible is bad
+        #
+        # PPO must discover that from driving outcomes.
+        # ====================================================
+
+        reward = (
+            -request_cost
+        )
 
         terminated = False
+
         truncated = False
 
         success = False
+
         collision = False
 
         # ====================================================
-        # 3A. REAL WAIT
+        # 4A. REAL WAIT
         # ====================================================
 
-        if drive_action == "WAIT":
+        if (
+            drive_action
+            == "WAIT"
+        ):
 
             self.waits += 1
 
-            # Task-level waiting cost.
             reward += (
                 WAIT_TIME_COST
             )
 
             belief_before_wait = (
-                self._planner_state()
+                self.belief.copy()
             )
 
             (
                 _,
-                _,
+                _environment_reward,
                 terminated,
                 truncated,
                 _,
@@ -962,21 +1495,24 @@ class RequestPolicyEnv(gym.Env):
                 ]
             )
 
-            # Hidden traffic is NOT read here.
-            # Belief evolves through the learned world model.
+            # Propagate what the ego believed before WAIT.
             self._advance_belief_after_wait(
                 belief_before_wait
             )
 
+            # Then fuse only legitimate fresh local sensing.
+            self._fuse_local_observation()
+
             if (
                 self.decisions
                 >= self.max_decisions
+                and not terminated
             ):
 
                 truncated = True
 
         # ====================================================
-        # 3B. REAL TURN
+        # 4B. REAL TURN
         # ====================================================
 
         else:
@@ -984,7 +1520,7 @@ class RequestPolicyEnv(gym.Env):
             (
                 success,
                 collision,
-                _,
+                _returned_reward,
             ) = execute_complete_turn(
                 self.sim
             )
@@ -992,7 +1528,7 @@ class RequestPolicyEnv(gym.Env):
             terminated = True
 
         # ====================================================
-        # 4. REAL OUTCOME REWARD
+        # 5. REAL OUTCOME REWARD
         # ====================================================
 
         if collision:
@@ -1010,11 +1546,16 @@ class RequestPolicyEnv(gym.Env):
         if (
             truncated
             and not success
+            and not collision
         ):
 
             reward -= (
                 self.timeout_penalty
             )
+
+        self.total_episode_reward += (
+            reward
+        )
 
         # ====================================================
         # INFO
@@ -1029,6 +1570,9 @@ class RequestPolicyEnv(gym.Env):
             "request_type":
                 request_type,
 
+            "message_type":
+                message_type,
+
             "received_message":
                 received,
 
@@ -1041,16 +1585,20 @@ class RequestPolicyEnv(gym.Env):
                 ],
 
             "planner_return":
-                best_plan[
-                    "return"
-                ]
-                * REWARD_SCALE,
+                (
+                    best_plan[
+                        "return"
+                    ]
+                    * REWARD_SCALE
+                ),
 
             "planner_turn_reward":
-                best_plan[
-                    "turn_reward"
-                ]
-                * REWARD_SCALE,
+                (
+                    best_plan[
+                        "turn_reward"
+                    ]
+                    * REWARD_SCALE
+                ),
 
             "success":
                 bool(
@@ -1074,6 +1622,12 @@ class RequestPolicyEnv(gym.Env):
             "none_actions":
                 self.none_actions,
 
+            "left_requests":
+                self.left_requests,
+
+            "right_requests":
+                self.right_requests,
+
             "waits":
                 self.waits,
 
@@ -1083,37 +1637,14 @@ class RequestPolicyEnv(gym.Env):
             "communication_cost":
                 self.total_communication_cost,
 
-            "left_known":
-                self.left_known,
+            "message_units":
+                self.total_message_units,
 
-            "right_known":
-                self.right_known,
+            "episode_reward":
+                self.total_episode_reward,
 
-            "left_belief":
-                (
-                    (
-                        self.left_belief_x,
-                        self.left_belief_speed,
-                    )
-                    if self.left_known
-                    else None
-                ),
-
-            "right_belief":
-                (
-                    (
-                        self.right_belief_x,
-                        self.right_belief_speed,
-                    )
-                    if self.right_known
-                    else None
-                ),
-
-            "left_age":
-                self.left_age,
-
-            "right_age":
-                self.right_age,
+            "belief":
+                self.belief.copy(),
 
             "candidates":
                 candidates,
@@ -1121,17 +1652,22 @@ class RequestPolicyEnv(gym.Env):
 
         return (
             self._get_observation(),
+
             float(
                 reward
             ),
+
             bool(
                 terminated
             ),
+
             bool(
                 truncated
             ),
+
             info,
         )
+
 
     # ========================================================
     # CLOSE
@@ -1162,7 +1698,7 @@ def train_request_policy(
         planning_horizon=
             args.planning_horizon,
 
-        gamma=
+        planner_gamma=
             args.planner_gamma,
 
         max_decisions=
@@ -1202,7 +1738,7 @@ def train_request_policy(
     )
 
     print(
-        "Actions:"
+        "\nActions:"
     )
 
     print(
@@ -1218,20 +1754,35 @@ def train_request_policy(
     )
 
     print(
-        "Communication cost:",
+        "\nCommunication base cost:",
         args.communication_cost,
     )
 
     print(
-        "Full obstruction: ENABLED"
+        (
+            "Actual request penalty = "
+            "base cost x message-size multiplier"
+        )
     )
 
     print(
-        "Driving policy: learned world model + MPC"
+        "\nDriving:"
     )
 
     print(
-        "PPO observation: belief + planner features"
+        "  frozen learned world model + MPC"
+    )
+
+    print(
+        "\nPPO observation:"
+    )
+
+    print(
+        "  21-D age-aware belief + planner features"
+    )
+
+    print(
+        "\nNo hardcoded request rule."
     )
 
     model = PPO(
@@ -1279,6 +1830,159 @@ def train_request_policy(
 
 
 # ============================================================
+# PRINT MESSAGE
+# ============================================================
+
+def print_received_message(
+    message,
+):
+
+    if message is None:
+
+        return
+
+    if (
+        message[
+            "message_type"
+        ]
+        == "full_state"
+    ):
+
+        print(
+            (
+                "    RECEIVED: "
+                "full_state, "
+                f"x={message['position']:.2f}, "
+                f"v={message['speed']:.2f}"
+            )
+        )
+
+    elif (
+        message[
+            "message_type"
+        ]
+        == "behavior"
+    ):
+
+        print(
+            (
+                "    RECEIVED: "
+                "behavior="
+                f"{message['behavior']}"
+            )
+        )
+
+
+# ============================================================
+# PRINT BELIEF
+# ============================================================
+
+def print_policy_belief(
+    belief,
+):
+
+    if (
+        belief[
+            LEFT_STATE_KNOWN
+        ]
+        >= 0.5
+    ):
+
+        left_state = (
+            f"x={belief[LEFT_X] * 100:.2f}, "
+            f"v={belief[LEFT_SPEED] * 15:.2f}, "
+            f"age="
+            f"{belief[LEFT_STATE_AGE] * AGE_SCALE:.0f}"
+        )
+
+    else:
+
+        left_state = "state=UNKNOWN"
+
+    if (
+        belief[
+            LEFT_BEHAVIOR_KNOWN
+        ]
+        >= 0.5
+    ):
+
+        left_behavior = (
+            f"behavior="
+            f"{belief[LEFT_BEHAVIOR]:.0f}, "
+            f"behavior_age="
+            f"{belief[LEFT_BEHAVIOR_AGE] * AGE_SCALE:.0f}"
+        )
+
+    else:
+
+        left_behavior = (
+            "behavior=UNKNOWN"
+        )
+
+    if (
+        belief[
+            RIGHT_STATE_KNOWN
+        ]
+        >= 0.5
+    ):
+
+        right_state = (
+            f"x={belief[RIGHT_X] * 100:.2f}, "
+            f"v={belief[RIGHT_SPEED] * 15:.2f}, "
+            f"age="
+            f"{belief[RIGHT_STATE_AGE] * AGE_SCALE:.0f}"
+        )
+
+    else:
+
+        right_state = "state=UNKNOWN"
+
+    if (
+        belief[
+            RIGHT_BEHAVIOR_KNOWN
+        ]
+        >= 0.5
+    ):
+
+        right_behavior = (
+            f"behavior="
+            f"{belief[RIGHT_BEHAVIOR]:.0f}, "
+            f"behavior_age="
+            f"{belief[RIGHT_BEHAVIOR_AGE] * AGE_SCALE:.0f}"
+        )
+
+    else:
+
+        right_behavior = (
+            "behavior=UNKNOWN"
+        )
+
+    print(
+        (
+            "    LEFT BELIEF: "
+            f"occ="
+            f"{belief[LEFT_OCCLUSION]:.1f}, "
+            f"visible="
+            f"{int(belief[LEFT_VISIBLE])}, "
+            f"{left_state}, "
+            f"{left_behavior}"
+        )
+    )
+
+    print(
+        (
+            "    RIGHT BELIEF: "
+            f"occ="
+            f"{belief[RIGHT_OCCLUSION]:.1f}, "
+            f"visible="
+            f"{int(belief[RIGHT_VISIBLE])}, "
+            f"{right_state}, "
+            f"{right_behavior}"
+        )
+    )
+
+
+# ============================================================
 # EVALUATE PPO
 # ============================================================
 
@@ -1303,7 +2007,7 @@ def evaluate_policy(
         planning_horizon=
             args.planning_horizon,
 
-        gamma=
+        planner_gamma=
             args.planner_gamma,
 
         max_decisions=
@@ -1323,15 +2027,32 @@ def evaluate_policy(
     )
 
     successes = 0
+
     collisions = 0
+
     timeouts = 0
 
     total_requests = 0
+
     total_initial_requests = 0
+
     total_refresh_requests = 0
+
     total_none_actions = 0
+
+    total_left_requests = 0
+
+    total_right_requests = 0
+
     total_waits = 0
+
     total_decisions = 0
+
+    total_message_units = 0.0
+
+    total_communication_cost = 0.0
+
+    total_episode_reward = 0.0
 
     print(
         "\n========================================"
@@ -1351,7 +2072,10 @@ def evaluate_policy(
             args.eval_episodes
         ):
 
-            observation, _ = env.reset(
+            (
+                observation,
+                _,
+            ) = env.reset(
                 seed=(
                     args.seed
                     + 10000
@@ -1360,6 +2084,7 @@ def evaluate_policy(
             )
 
             terminated = False
+
             truncated = False
 
             info = {}
@@ -1372,8 +2097,10 @@ def evaluate_policy(
             if verbose:
 
                 print(
-                    f"\n--- Episode "
-                    f"{episode + 1} ---"
+                    (
+                        f"\n--- Episode "
+                        f"{episode + 1} ---"
+                    )
                 )
 
             while not (
@@ -1381,7 +2108,10 @@ def evaluate_policy(
                 or truncated
             ):
 
-                action, _ = model.predict(
+                (
+                    action,
+                    _,
+                ) = model.predict(
                     observation,
                     deterministic=True,
                 )
@@ -1399,8 +2129,10 @@ def evaluate_policy(
                 if verbose:
 
                     print(
-                        f"\nDecision "
-                        f"{info['decisions'] - 1}"
+                        (
+                            f"\nDecision "
+                            f"{info['decisions'] - 1}"
+                        )
                     )
 
                     print(
@@ -1417,81 +2149,17 @@ def evaluate_policy(
                         ],
                     )
 
-                    if (
+                    print_received_message(
                         info[
                             "received_message"
                         ]
-                        is not None
-                    ):
+                    )
 
-                        (
-                            position,
-                            speed,
-                        ) = info[
-                            "received_message"
+                    print_policy_belief(
+                        info[
+                            "belief"
                         ]
-
-                        print(
-                            (
-                                "    RECEIVED: "
-                                f"x={position:.2f}, "
-                                f"v={speed:.2f}"
-                            )
-                        )
-
-                    if info[
-                        "left_known"
-                    ]:
-
-                        (
-                            left_x,
-                            left_speed,
-                        ) = info[
-                            "left_belief"
-                        ]
-
-                        print(
-                            (
-                                "    LEFT BELIEF: "
-                                f"x={left_x:.2f}, "
-                                f"v={left_speed:.2f}, "
-                                f"age="
-                                f"{info['left_age']}"
-                            )
-                        )
-
-                    else:
-
-                        print(
-                            "    LEFT BELIEF: UNKNOWN"
-                        )
-
-                    if info[
-                        "right_known"
-                    ]:
-
-                        (
-                            right_x,
-                            right_speed,
-                        ) = info[
-                            "right_belief"
-                        ]
-
-                        print(
-                            (
-                                "    RIGHT BELIEF: "
-                                f"x={right_x:.2f}, "
-                                f"v={right_speed:.2f}, "
-                                f"age="
-                                f"{info['right_age']}"
-                            )
-                        )
-
-                    else:
-
-                        print(
-                            "    RIGHT BELIEF: UNKNOWN"
-                        )
+                    )
 
                     print(
                         "    PLANNER:",
@@ -1525,10 +2193,27 @@ def evaluate_policy(
                     )
 
                     print(
+                        (
+                            "    message units="
+                            f"{info['message_units']:.2f}, "
+                            "comm cost="
+                            f"{info['communication_cost']:.3f}"
+                        )
+                    )
+
+                    print(
                         "    waits=",
                         info[
                             "waits"
                         ],
+                    )
+
+                    print(
+                        "    step reward=",
+                        round(
+                            reward,
+                            3,
+                        ),
                     )
 
                     if args.render:
@@ -1553,6 +2238,9 @@ def evaluate_policy(
                 truncated
                 and not info[
                     "success"
+                ]
+                and not info[
+                    "collision"
                 ]
             )
 
@@ -1580,6 +2268,18 @@ def evaluate_policy(
                 ]
             )
 
+            total_left_requests += (
+                info[
+                    "left_requests"
+                ]
+            )
+
+            total_right_requests += (
+                info[
+                    "right_requests"
+                ]
+            )
+
             total_waits += (
                 info[
                     "waits"
@@ -1589,6 +2289,24 @@ def evaluate_policy(
             total_decisions += (
                 info[
                     "decisions"
+                ]
+            )
+
+            total_message_units += (
+                info[
+                    "message_units"
+                ]
+            )
+
+            total_communication_cost += (
+                info[
+                    "communication_cost"
+                ]
+            )
+
+            total_episode_reward += (
+                info[
+                    "episode_reward"
                 ]
             )
 
@@ -1641,6 +2359,20 @@ def evaluate_policy(
                 )
 
                 print(
+                    "    Left requests:",
+                    info[
+                        "left_requests"
+                    ],
+                )
+
+                print(
+                    "    Right requests:",
+                    info[
+                        "right_requests"
+                    ],
+                )
+
+                print(
                     "    Waits:",
                     info[
                         "waits"
@@ -1655,6 +2387,16 @@ def evaluate_policy(
                 )
 
                 print(
+                    "    Message units:",
+                    round(
+                        info[
+                            "message_units"
+                        ],
+                        3,
+                    ),
+                )
+
+                print(
                     "    Communication cost:",
                     round(
                         info[
@@ -1664,9 +2406,23 @@ def evaluate_policy(
                     ),
                 )
 
+                print(
+                    "    Episode reward:",
+                    round(
+                        info[
+                            "episode_reward"
+                        ],
+                        3,
+                    ),
+                )
+
     finally:
 
         env.close()
+
+    episodes = float(
+        args.eval_episodes
+    )
 
     print(
         "\n========================================"
@@ -1687,64 +2443,89 @@ def evaluate_policy(
 
     print(
         "Success rate:",
-        (
-            f"{successes / args.eval_episodes:.2%}"
-        ),
+        f"{successes / episodes:.2%}",
     )
 
     print(
         "Collision rate:",
-        (
-            f"{collisions / args.eval_episodes:.2%}"
-        ),
+        f"{collisions / episodes:.2%}",
     )
 
     print(
         "Timeout rate:",
-        (
-            f"{timeouts / args.eval_episodes:.2%}"
-        ),
+        f"{timeouts / episodes:.2%}",
     )
 
     print(
         "Average requests:",
-        (
-            f"{total_requests / args.eval_episodes:.2f}"
-        ),
+        f"{total_requests / episodes:.2f}",
     )
 
     print(
         "Average initial requests:",
         (
-            f"{total_initial_requests / args.eval_episodes:.2f}"
+            f"{total_initial_requests / episodes:.2f}"
         ),
     )
 
     print(
         "Average refresh requests:",
         (
-            f"{total_refresh_requests / args.eval_episodes:.2f}"
+            f"{total_refresh_requests / episodes:.2f}"
         ),
     )
 
     print(
         "Average NONE actions:",
         (
-            f"{total_none_actions / args.eval_episodes:.2f}"
+            f"{total_none_actions / episodes:.2f}"
+        ),
+    )
+
+    print(
+        "Average left requests:",
+        (
+            f"{total_left_requests / episodes:.2f}"
+        ),
+    )
+
+    print(
+        "Average right requests:",
+        (
+            f"{total_right_requests / episodes:.2f}"
         ),
     )
 
     print(
         "Average waits:",
-        (
-            f"{total_waits / args.eval_episodes:.2f}"
-        ),
+        f"{total_waits / episodes:.2f}",
     )
 
     print(
         "Average decisions:",
         (
-            f"{total_decisions / args.eval_episodes:.2f}"
+            f"{total_decisions / episodes:.2f}"
+        ),
+    )
+
+    print(
+        "Average message units:",
+        (
+            f"{total_message_units / episodes:.2f}"
+        ),
+    )
+
+    print(
+        "Average communication cost:",
+        (
+            f"{total_communication_cost / episodes:.3f}"
+        ),
+    )
+
+    print(
+        "Average PPO episode reward:",
+        (
+            f"{total_episode_reward / episodes:.2f}"
         ),
     )
 
@@ -1761,7 +2542,7 @@ def main():
         "--world-model",
         default=(
             "models/"
-            "driving_world_model.pt"
+            "driving_world_model_age_2k.pt"
         ),
     )
 
@@ -1769,7 +2550,7 @@ def main():
         "--output-model",
         default=(
             "models/"
-            "request_policy_ppo_final"
+            "request_policy_ppo_age"
         ),
     )
 
@@ -1848,10 +2629,12 @@ def main():
 
     try:
 
-        from stable_baselines3 import PPO
+        from stable_baselines3 import (
+            PPO,
+        )
 
         from stable_baselines3.common.monitor import (
-            Monitor
+            Monitor,
         )
 
     except ImportError as error:
