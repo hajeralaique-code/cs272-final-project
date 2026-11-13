@@ -1,23 +1,23 @@
 # Communication-Efficient World Models for Connected Driving
 
-CS 272 Final Project — Fall 2026
+**CS 272 Final Project — Fall 2026**
 
 ## Overview
 
-This project studies **communication-efficient cooperative sensing for autonomous driving**.
+This project studies communication-efficient cooperative sensing for autonomous driving.
 
-We extend HighwayEnv with a partially observable T-intersection where an ego vehicle must safely make a left turn while approaching traffic may be hidden by parked vehicles.
+We extend HighwayEnv with a partially observable T-intersection where an ego vehicle must safely make a left turn while approaching traffic may be partially or fully occluded by parked vehicles.
 
-The ego vehicle does not automatically receive complete information about the road. Instead, it must decide whether its current local information is sufficient or whether it should request additional information from connected vehicles.
+The ego vehicle does not automatically receive complete information about surrounding traffic. Instead, it maintains a persistent belief about the scene and can selectively request additional information from connected vehicles.
 
 The main research question is:
 
-> **Can an autonomous vehicle learn when and what information to request while maintaining safe driving performance and reducing unnecessary communication?**
+> **Can an autonomous vehicle learn when, who, and what information to request while maintaining safe driving performance and reducing unnecessary communication?**
 
 The project combines two learned components:
 
 1. **Driving world model** — learns how the traffic scene evolves and is used by a model-predictive controller (MPC) to choose driving actions.
-2. **Request policy** — a PPO policy that learns whether to request information from the left, request information from the right, or make no request.
+2. **Communication request policy** — a PPO policy that learns whether communication is necessary, which neighboring vehicle to query, and what type of information to request.
 
 ---
 
@@ -25,7 +25,7 @@ The project combines two learned components:
 
 The complete decision process is:
 
-```text id="20woxj"
+```text
 HighwayEnv Simulator
         |
         v
@@ -35,29 +35,34 @@ Local Partial Observation
 Age-Aware Persistent Belief
         |
         v
-PPO Request Policy
-   /     |      \
-NONE   LEFT   RIGHT
-   \     |      /
-    Communication
-        Reply
-          |
-          v
-   Updated Belief
-          |
-          v
- Learned World Model
-          |
-          v
-     MPC Planner
-          |
-      WAIT / TURN
-          |
-          v
-  Environment Step
+PPO Communication Policy
+        |
+        +-----------------------------+
+        |              |              |
+       NONE        LEFT/RIGHT     LEFT/RIGHT
+                   BEHAVIOR          STATE
+        |              |              |
+        +--------------+--------------+
+                       |
+                       v
+                Updated Belief
+                       |
+                       v
+               Learned World Model
+                       |
+                       v
+                  MPC Planner
+                       |
+                       v
+                  WAIT / TURN
+                       |
+                       v
+                Environment Step
 ```
 
-The communication policy does not receive hidden simulator state. Information that is not locally visible must either remain unknown or be obtained through communication.
+The PPO policy never receives hidden simulator ground truth.
+
+Information unavailable through local sensing remains unknown unless it has previously been observed or is explicitly obtained through communication.
 
 ---
 
@@ -65,412 +70,735 @@ The communication policy does not receive hidden simulator state. Information th
 
 The main environment is implemented in:
 
-```text id="8bqruw"
+```text
 envs/intersection_env.py
 ```
 
-It extends HighwayEnv with the custom intersection scenario used by the project.
+It extends HighwayEnv with the custom T-intersection used throughout the project.
 
 ## Driving Task
 
-The ego vehicle approaches a T-intersection and must safely complete a left turn.
+The ego vehicle starts on the south approach of a T-intersection and must safely complete a left turn.
 
-The driving actions used by the planner are:
+Traffic approaches from:
 
-```text id="5gtmbp"
+- the left;
+- the right.
+
+The driving planner chooses between:
+
+```text
 WAIT
 TURN
 ```
 
-Traffic approaches the intersection from both the left and right.
+Waiting has a time penalty, so simply waiting forever is not an effective strategy.
 
-The ego must determine when there is a sufficiently safe gap to turn.
-
-Waiting has a cost, so the ego should not simply wait indefinitely.
-
----
-
-# Partial Observability
-
-Parked vehicles near the intersection obstruct the ego vehicle's view of approaching traffic.
-
-The environment includes different levels of occlusion so that communication is not equally useful in every scenario.
-
-## Partial Occlusion
-
-Under partial occlusion, the ego has limited visibility of the approaching road.
-
-A vehicle that is initially hidden may eventually become locally visible as the scene evolves.
-
-In this condition, communication can provide semantic behavior information such as:
-
-```text id="skt8cc"
-constant
-accelerate
-decelerate
-```
-
-Because the ego may eventually obtain vehicle-state information through local sensing, requesting communication is not always necessary.
-
-## Full Occlusion
-
-Under full occlusion, the approaching traffic is hidden from the ego's local observation.
-
-Communication can provide richer state information such as:
-
-```text id="dtxmga"
-position
-speed
-```
-
-The difference between partial and full occlusion creates different communication needs.
+The ego must determine when a sufficiently safe gap exists to complete the turn.
 
 ---
 
 # Traffic Variation
 
-Approaching traffic is randomized to prevent the ego vehicle from learning one fixed turning rule.
+Approaching traffic is randomized so that the ego cannot solve the task using one fixed timing rule.
 
-Traffic includes different:
+Each side independently varies in:
 
-### Speed classes
+### Speed class
 
-```text id="ovj00w"
+```text
 slow
 fast
 ```
 
-### Behaviors
+### Behavior
 
-```text id="1dczve"
+```text
 constant
 accelerate
 decelerate
 ```
 
-### Occlusion conditions
+### Occlusion
 
-```text id="thaqmc"
+```text
 partial
 full
 ```
 
-As a result, the safety of a turn depends on the current traffic situation rather than only on elapsed time.
+Traffic behavior affects how vehicle speed evolves over time.
+
+For example:
+
+```text
+constant
+    → approximately maintain speed
+
+accelerate
+    → increase speed while approaching
+
+decelerate
+    → decrease speed while approaching
+```
+
+Therefore, a vehicle's current position and speed do not necessarily completely determine what it will do next.
+
+---
+
+# Partial Observability
+
+Parked vehicles near the intersection create different information conditions.
+
+The purpose of partial observability is to make communication potentially valuable while ensuring that communication is not always necessary.
+
+## Partial Occlusion
+
+Under partial occlusion, the ego can locally observe the approaching vehicle's:
+
+```text
+position
+speed
+```
+
+However, the vehicle's underlying behavior remains unknown:
+
+```text
+constant
+accelerate
+decelerate
+```
+
+Conceptually:
+
+```text
+PARTIAL OCCLUSION
+
+position    = KNOWN
+speed       = KNOWN
+behavior    = UNKNOWN
+```
+
+The ego may therefore already possess enough kinematic information to drive safely without communication.
+
+If behavior information would improve planning, it can request the cheaper semantic behavior message.
+
+The policy is still allowed to request state information, but doing so may be redundant because position and speed are already locally available.
+
+Importantly, this redundancy is **not hardcoded into the policy**. PPO must learn whether paying for the information is worthwhile.
+
+## Full Occlusion
+
+Under full occlusion, approaching traffic is initially hidden.
+
+Conceptually:
+
+```text
+FULL OCCLUSION
+
+position    = UNKNOWN
+speed       = UNKNOWN
+behavior    = UNKNOWN
+```
+
+The traffic vehicle eventually becomes locally observable when it emerges near the intersection.
+
+Before that happens, communication can provide information that is unavailable through local sensing.
+
+---
+
+# Communication Model
+
+Communication is selective and costly.
+
+At every communication decision, PPO chooses one of five actions:
+
+```text
+0 = NONE
+1 = LEFT_BEHAVIOR
+2 = LEFT_STATE
+3 = RIGHT_BEHAVIOR
+4 = RIGHT_STATE
+```
+
+This means the learned policy jointly determines:
+
+### When to communicate
+
+```text
+NONE
+vs.
+REQUEST
+```
+
+Repeated requests accumulate additional communication cost, so the policy also implicitly learns **how frequently to communicate**.
+
+### Who to query
+
+```text
+LEFT
+vs.
+RIGHT
+```
+
+### What to request
+
+```text
+BEHAVIOR
+vs.
+STATE
+```
+
+The environment does not automatically choose the message type based on occlusion.
+
+That choice belongs to PPO.
+
+---
+
+# Message Types
+
+Two communication products are available.
+
+## Behavior Message
+
+A behavior request returns a semantic label:
+
+```text
+constant
+accelerate
+decelerate
+```
+
+It is intentionally compact and inexpensive.
+
+Communication size:
+
+```text
+0.5 message units
+```
+
+## State Message
+
+A state request returns:
+
+```text
+position
+speed
+```
+
+It contains richer kinematic information and is more expensive.
+
+Communication size:
+
+```text
+1.0 message unit
+```
+
+The communication penalty is:
+
+```text
+communication penalty
+        =
+communication-cost lambda
+        ×
+message units
+```
+
+For example, if:
+
+```text
+lambda = 5
+```
+
+then:
+
+```text
+BEHAVIOR request
+0.5 × 5 = 2.5 cost
+
+STATE request
+1.0 × 5 = 5.0 cost
+```
+
+Making multiple requests causes these costs to accumulate.
+
+This creates two communication tradeoffs simultaneously:
+
+```text
+How often should I communicate?
+
+How much information should I purchase when I communicate?
+```
+
+---
+
+# Why Message Type Is Learned
+
+The communication protocol deliberately does not contain a rule such as:
+
+```text
+if partial:
+    request behavior
+
+if full:
+    request state
+```
+
+Instead, both message types remain available.
+
+For example, under partial occlusion:
+
+```text
+Local information:
+position = known
+speed = known
+behavior = unknown
+```
+
+PPO could choose:
+
+```text
+NONE
+BEHAVIOR
+STATE
+```
+
+A STATE request may be redundant and expensive, while BEHAVIOR may provide useful new information for half the message cost.
+
+The policy must discover this relationship through reward.
+
+Under full occlusion:
+
+```text
+position = unknown
+speed = unknown
+behavior = unknown
+```
+
+PPO may decide that:
+
+- no communication is necessary;
+- cheap behavior information is sufficient;
+- or richer state information is worth its larger cost.
+
+This directly implements the project's central question of **when and what information should be requested**.
 
 ---
 
 # Age-Aware Persistent Belief
 
-The ego maintains an **age-aware persistent belief** about traffic.
+The ego maintains a persistent belief rather than forgetting information after each decision.
 
-This is important because information should not disappear immediately after it is observed or communicated.
+This is important because communicated or locally observed information remains useful after the timestep in which it was acquired.
 
-For example, suppose the ego requests information about a hidden left vehicle and receives:
+For example, suppose a state message reports:
 
-```text id="5dsv71"
+```text
 position = -40
 speed = 8
 ```
 
-Immediately after receiving the message:
+Immediately afterward:
 
-```text id="ht3sco"
+```text
 state_known = 1
 state_age = 0
 ```
 
-If the ego waits without requesting another message, the information remains in memory but becomes older:
+After waiting:
 
-```text id="x2hq43"
+```text
+state_known = 1
 state_age = 1
 ```
 
 and later:
 
-```text id="z00qz5"
+```text
+state_known = 1
 state_age = 2
 ```
 
-The system can therefore distinguish between:
+The ego therefore distinguishes among:
 
 - completely unknown information;
-- fresh information;
-- previously observed information;
+- newly acquired information;
+- previously acquired information;
 - increasingly stale information.
 
-State information and behavior information maintain separate age values.
+State and behavior maintain **separate ages**.
 
-The final world-model belief contains 21 dimensions representing information about the ego vehicle and the traffic on both sides of the intersection.
+For example:
 
-Conceptually, each side contains information such as:
+```text
+state_known = 1
+state_age = 5
 
-```text id="68is07"
+behavior_known = 1
+behavior_age = 1
+```
+
+means that the ego has relatively old kinematic information but comparatively fresh behavior information.
+
+This allows PPO to potentially learn which information needs refreshing.
+
+---
+
+# 21-Dimensional Belief State
+
+The world model operates on a 21-dimensional age-aware belief.
+
+The belief contains ego information plus separate information for LEFT and RIGHT traffic.
+
+Conceptually, each traffic side contains:
+
+```text
 occlusion
 visibility
-state known
+
+state_known
 position
 speed
-state age
-behavior known
+state_age
+
+behavior_known
 behavior
-behavior age
+behavior_age
 ```
 
----
+The representation explicitly separates:
 
-# Why Persistent Belief Is Important
-
-Without persistent belief, communication would only be useful during the exact timestep in which the message was received.
-
-The policy might then be forced into behavior such as:
-
-```text id="tkcajp"
-REQUEST_LEFT
-WAIT
-REQUEST_LEFT
-WAIT
-REQUEST_LEFT
+```text
+state knowledge
 ```
 
-because previously received information would be forgotten.
+from:
 
-Instead, persistent belief allows the policy to reuse information:
-
-```text id="2pcz6i"
-REQUEST_LEFT
-WAIT
-NONE
-WAIT
-NONE
+```text
+behavior knowledge
 ```
 
-The communication policy can therefore learn whether it needs:
-
-- an initial request;
-- no new information;
-- or a refresh of previously acquired information.
-
-Local sensing can also refresh information without communication when an approaching vehicle becomes visible.
-
----
-
-# Driving World Model
-
-The final world-model training code is:
-
-```text id="93luef"
-scripts/train_driving_world_model.py
-```
-
-This script collects age-aware persistent-belief transitions from the environment and trains the driving world model.
-
-The world model learns a relationship of the form:
-
-```text id="3hxnb4"
-current belief
-      +
-driving action
-      |
-      v
- learned world model
-      |
-      +--> predicted next state
-      +--> predicted reward
-      +--> predicted terminal outcome
-```
-
-The world model must learn how traffic evolves under different:
-
-- speeds;
-- behaviors;
-- visibility conditions;
-- information conditions;
-- information ages.
-
-The final trained world model is stored in:
-
-```text id="vx0dlr"
-models/driving_world_model_age_2k.pt
-```
-
-This model is frozen when training and evaluating the final communication policy.
-
----
-
-# Model-Predictive Control
-
-The driving planner uses **Model-Predictive Control (MPC)** with the learned world model.
-
-The relevant evaluation code is:
-
-```text id="wrc0d8"
-scripts/evaluate_driving_mpc.py
-```
-
-The planner considers candidate driving plans such as:
-
-```text id="mm3byv"
-TURN
-
-WAIT -> TURN
-
-WAIT -> WAIT -> TURN
-
-WAIT -> WAIT -> WAIT -> TURN
-```
-
-Instead of executing these candidate plans in the real environment, it predicts their outcomes using the learned world model.
-
-The planner selects the candidate with the highest predicted return and executes only its first action.
-
-At the next decision step, planning is performed again using the updated belief.
-
----
-
-# Communication Request Policy
-
-The communication policy is implemented and trained in:
-
-```text id="1ufb4w"
-scripts/train_request_policy.py
-```
-
-The request policy uses **Proximal Policy Optimization (PPO)**.
-
-Its action space is:
-
-```text id="ufr11f"
-0 = NONE
-1 = REQUEST_LEFT
-2 = REQUEST_RIGHT
-```
-
-`NONE` means the ego continues using its current local observation and persistent belief without paying for additional communication.
-
-`REQUEST_LEFT` requests information associated with traffic approaching from the left.
-
-`REQUEST_RIGHT` requests information associated with traffic approaching from the right.
-
-There is no hardcoded rule that determines when communication must occur.
-
-The policy learns request behavior from reward.
-
----
-
-# Communication Cost
-
-Every communication request has a cost.
-
-The cost represents the bandwidth, latency, or communication resources required to obtain additional information.
-
-Different message types can contain different amounts of information.
-
-A small semantic behavior message is treated as cheaper than a richer state message.
-
-Conceptually:
-
-```text id="3i91zj"
-communication penalty
-      =
-communication cost
-      x
-message-size multiplier
-```
-
-This prevents requesting information at every decision from automatically becoming the best strategy.
-
-The policy must instead learn whether the expected benefit of additional information is worth its cost.
+This is important because communication can now independently acquire either type.
 
 ---
 
 # Initial and Refresh Requests
 
-The project distinguishes between **initial requests** and **refresh requests**.
+The system distinguishes between obtaining information for the first time and refreshing information that is already stored.
 
 ## Initial Request
 
-An initial request obtains information that the ego does not currently know.
-
 Example:
 
-```text id="7gq6ab"
-UNKNOWN
-   |
-REQUEST
-   |
-KNOWN
-age = 0
+```text
+state_known = 0
+        |
+        | STATE request
+        v
+state_known = 1
+state_age = 0
+```
+
+or:
+
+```text
+behavior_known = 0
+        |
+        | BEHAVIOR request
+        v
+behavior_known = 1
+behavior_age = 0
 ```
 
 ## Refresh Request
 
-A refresh request updates information that is already stored in the persistent belief but has become older.
+Suppose:
 
-Example:
-
-```text id="wcmg2h"
-KNOWN
-age = 4
-   |
-REQUEST
-   |
-UPDATED
-age = 0
+```text
+state_known = 1
+state_age = 5
 ```
 
-This distinction helps determine whether a policy is efficiently reusing previously obtained information or repeatedly requesting the same information.
+A new STATE request produces:
+
+```text
+state_known = 1
+state_age = 0
+```
+
+The same mechanism exists independently for behavior.
+
+This makes it possible to analyze whether the learned policy efficiently reuses stored information or repeatedly pays to refresh it.
+
+---
+
+# Driving World Model
+
+The driving world model is trained by:
+
+```text
+scripts/train_driving_world_model.py
+```
+
+The world model predicts:
+
+```text
+current belief
+      +
+driving action
+      |
+      v
+LEARNED WORLD MODEL
+      |
+      +--> next belief/state change
+      +--> driving reward
+      +--> terminal outcome
+```
+
+The driving action is:
+
+```text
+WAIT
+or
+TURN
+```
+
+The world model is trained using transitions collected from the real HighwayEnv-based simulator.
+
+It learns across variation in:
+
+- traffic speed;
+- traffic behavior;
+- partial/full occlusion;
+- local visibility;
+- state knowledge;
+- behavior knowledge;
+- state age;
+- behavior age;
+- WAIT/TURN actions.
+
+---
+
+# Independent Information Training
+
+Because PPO can independently request STATE or BEHAVIOR, the world model must understand beliefs containing different combinations of information.
+
+Each traffic side can conceptually be in one of four communicated-information states:
+
+```text
+NONE
+BEHAVIOR
+STATE
+STATE + BEHAVIOR
+```
+
+Across LEFT and RIGHT, the training procedure covers the resulting information combinations.
+
+Examples include:
+
+```text
+LEFT state known
+RIGHT unknown
+```
+
+```text
+LEFT behavior known
+RIGHT state known
+```
+
+```text
+LEFT state + behavior known
+RIGHT behavior known
+```
+
+```text
+both sides unknown
+```
+
+This prevents the world model from assuming that a particular message type must correspond to a particular occlusion condition.
+
+---
+
+# Model-Predictive Control
+
+Driving decisions are made using Model-Predictive Control (MPC).
+
+Relevant code includes:
+
+```text
+scripts/evaluate_driving_mpc.py
+```
+
+and the planner used by:
+
+```text
+scripts/train_request_policy.py
+```
+
+The planner considers candidate plans such as:
+
+```text
+TURN
+
+WAIT → TURN
+
+WAIT → WAIT → TURN
+
+WAIT → WAIT → WAIT → TURN
+
+...
+```
+
+Rather than testing these plans in the real environment, MPC rolls them forward using the learned world model.
+
+Each candidate receives a predicted return.
+
+The planner chooses the candidate with the highest predicted return and executes only the first real driving action.
+
+Then the process repeats using the updated belief.
+
+This is a receding-horizon planning approach.
+
+---
+
+# PPO Communication Policy
+
+The communication policy is implemented in:
+
+```text
+scripts/train_request_policy.py
+```
+
+It uses Proximal Policy Optimization (PPO).
+
+The policy receives:
+
+```text
+21-D age-aware belief
++
+previous communication action
++
+world-model planner features
+```
+
+The action space is:
+
+```text
+NONE
+LEFT_BEHAVIOR
+LEFT_STATE
+RIGHT_BEHAVIOR
+RIGHT_STATE
+```
+
+The policy does **not** receive hidden simulator ground truth.
+
+There is no hardcoded:
+
+```text
+if hidden → request
+
+if partial → behavior
+
+if full → state
+
+if old → refresh
+
+if TTC is small → request
+```
+
+Instead, communication behavior is learned from the final reward.
+
+---
+
+# PPO Reward
+
+Communication cost is paid immediately when a request is made.
+
+The policy then receives the consequences of the real driving outcome.
+
+Conceptually:
+
+```text
+reward
+=
+driving outcome
+-
+communication cost
+-
+waiting cost
+```
+
+Successful driving is rewarded.
+
+Collisions are strongly penalized.
+
+Waiting incurs a smaller time penalty.
+
+Communication incurs:
+
+```text
+lambda × message units
+```
+
+Therefore PPO must balance:
+
+```text
+SAFETY
+    vs.
+WAITING
+    vs.
+COMMUNICATION
+```
 
 ---
 
 # Planning Value of Communication
 
-The project also includes an analytic planning-value diagnostic:
+The repository includes:
 
-```text id="up1rlj"
+```text
 scripts/diagnose_request_value.py
 ```
 
-The idea is to ask:
+This diagnostic asks:
 
-> **How much would additional information improve the driving planner's predicted plan?**
+> How much could additional information improve the world-model planner's predicted driving plan?
 
-The diagnostic compares planning under:
+Planning value is conceptually:
 
-```text id="4sm84b"
-LOCAL
-LEFT
-RIGHT
-BOTH
+```text
+value with additional information
+-
+value without additional information
 ```
 
-For example, if the planner predicts a poor outcome using only local information but predicts a much safer plan after receiving LEFT information, then LEFT has high planning value.
+The diagnostic can help determine whether communication changes:
 
-This analysis helps determine whether communication can meaningfully change:
-
-- predicted return;
+- predicted driving return;
 - the immediate WAIT/TURN decision;
-- the preferred amount of waiting.
+- the preferred number of waits;
+- which information source appears most valuable.
 
-It is also useful for understanding why one side may be requested more frequently than the other.
+This is useful for understanding why the learned policy prefers particular requests.
 
 ---
 
 # Communication Baselines
 
-The main communication evaluation is implemented in:
+The main baseline evaluation is implemented in:
 
-```text id="7iyud7"
+```text
 scripts/evaluate_baselines.py
 ```
 
-The script compares several communication strategies while keeping the driving system fixed.
+The goal is to compare communication strategies while holding the driving system fixed.
 
-All methods use:
+All methods should use:
 
 - the same environment;
 - the same frozen driving world model;
 - the same MPC planner;
-- the same sequence of scenario seeds.
+- the same scenario seeds.
 
 Only communication behavior changes.
 
@@ -478,127 +806,182 @@ Only communication behavior changes.
 
 Never requests information.
 
-This measures how well the driving system performs using local information alone.
+Purpose:
+
+> Measure how well the vehicle can drive using only local sensing and persistent belief.
 
 ## Full Oracle
 
-Receives complete fresh information about both sides at every decision.
+Provides complete fresh information.
 
-This provides an information-rich driving reference but represents the worst communication case.
+Purpose:
 
-## Random Request
+> Provide an information-rich driving upper reference while representing a communication-heavy strategy.
 
-Requests information randomly.
+## Random Communication
 
-This tests whether simply communicating occasionally is enough or whether learned request selection matters.
+Chooses communication without using the learned PPO policy.
+
+Purpose:
+
+> Test whether simply sending messages is enough, or whether learned selection matters.
 
 ## PPO Request Policy
 
-Uses the learned PPO policy to select:
+The proposed learned communication method.
 
-```text id="cx5fy4"
+It chooses among:
+
+```text
 NONE
-LEFT
-RIGHT
+LEFT_BEHAVIOR
+LEFT_STATE
+RIGHT_BEHAVIOR
+RIGHT_STATE
 ```
-
-This is the primary learned communication method.
 
 ## Plan-Value*
 
-The Plan-Value reference uses the world-model planner to compare the value of:
+The project also uses a planning-value reference based on the world-model planner.
 
-```text id="hr5e1c"
-NONE
-LEFT
-RIGHT
-```
+The `*` is important.
 
-The idea is approximately:
+The current planning-value implementation may inspect the actual possible reply before deciding which communication action would be best.
 
-```text id="yuh1gr"
-request value
-=
-planning value with information
--
-planning value without information
--
-communication cost
-```
+It therefore has oracle information during request selection.
 
-The current implementation is labeled `PLAN-VALUE*` because it can inspect the possible actual reply before choosing which request would be most useful.
-
-It should therefore be interpreted as an **oracle planning-value reference**, rather than a deployable communication policy.
+For that reason, `PLAN-VALUE*` should be interpreted as an **oracle/reference policy**, not a deployable communication policy.
 
 ---
 
 # Communication-Cost Experiments
 
-The final communication-cost experiments are automated by:
+The communication tradeoff is evaluated across multiple values of:
 
-```text id="p1ghay"
+```text
+lambda
+```
+
+where larger lambda makes communication more expensive.
+
+The experiment runner is:
+
+```text
 scripts/run_lambda_sweep.py
 ```
 
-This script trains and evaluates request policies across multiple communication costs and random seeds.
+The sweep supports:
 
-It supports:
-
-- multiple communication-cost values;
+- multiple communication costs;
 - multiple PPO training seeds;
-- automatic PPO training;
+- automatic policy training;
 - automatic evaluation;
 - CSV result storage;
-- saving after each completed experiment;
-- resuming an interrupted sweep.
+- saving completed runs incrementally.
 
-Resume support prevents already completed configurations from being unnecessarily retrained.
+The final experiment is intended to answer:
+
+> As communication becomes more expensive, does PPO learn to communicate less or choose cheaper information while maintaining useful driving performance?
+
+---
+
+# Evaluation Metrics
+
+Driving metrics include:
+
+```text
+success rate
+collision rate
+timeout rate
+episode return
+waiting decisions
+```
+
+Communication metrics include:
+
+```text
+requests per episode
+NONE actions
+LEFT requests
+RIGHT requests
+initial requests
+refresh requests
+message units
+communication cost
+```
+
+With the learned message-type action space, communication behavior can additionally be analyzed by:
+
+```text
+BEHAVIOR requests
+STATE requests
+```
+
+The most important result is not simply minimizing messages.
+
+The objective is to obtain **better driving performance for a given communication budget**.
+
+---
+
+# Multi-Seed Evaluation
+
+Final experiments are run across multiple PPO random seeds.
+
+This is important because reinforcement-learning performance can vary between training runs.
+
+Results should therefore be summarized using statistics such as:
+
+```text
+mean
+standard deviation
+```
+
+rather than drawing conclusions from one trained PPO checkpoint.
 
 ---
 
 # Raw Experimental Data
 
-The main raw experiment file is:
+Experiment results are stored under:
 
-```text id="vq6yge"
-results/lambda_sweep_raw.csv
+```text
+results/
 ```
 
-This contains the results from the final multi-cost, multi-seed PPO experiments.
+The final multi-cost/multi-seed experiment CSV is generated by:
 
-The raw data is stored separately from the trained models so results can be analyzed without rerunning every PPO training job.
+```text
+scripts/run_lambda_sweep.py
+```
+
+Raw experimental data is kept separate from trained model checkpoints so results can be analyzed without rerunning every training job.
 
 ---
 
 # Trained Models
 
-The final repository includes two trained models.
+Trained checkpoints are stored under:
 
-## Driving World Model
-
-```text id="r4m7ga"
-models/driving_world_model_age_2k.pt
+```text
+models/
 ```
 
-This is the final age-aware driving world model used by MPC.
+The project uses two major learned components:
 
-## Request Policy
-
-```text id="qwx44a"
-models/request_policy_final.zip
+```text
+Driving world model
+PPO communication policy
 ```
 
-This is a representative trained PPO communication policy.
+The exact final checkpoint filenames should correspond to the models used for the final reported experiments.
 
-It is included so the learned request behavior can be loaded without retraining PPO.
-
-The final experimental conclusions should be based on the multi-seed raw results rather than only this single representative checkpoint.
+Intermediate and smoke-test checkpoints are development artifacts and should not be interpreted as final experimental models.
 
 ---
 
 # Repository Structure
 
-```text id="8qz5dp"
+```text
 cs272-final-project/
 |
 ├── envs/
@@ -606,11 +989,11 @@ cs272-final-project/
 │   └── intersection_env.py
 │
 ├── models/
-│   ├── driving_world_model_age_2k.pt
-│   └── request_policy_final.zip
+│   ├── <final driving world model>
+│   └── <representative final PPO request policy>
 │
 ├── results/
-│   └── lambda_sweep_raw.csv
+│   └── <final multi-seed experiment data>
 │
 ├── scripts/
 │   ├── test_intersection.py
@@ -634,99 +1017,85 @@ cs272-final-project/
 
 Makes the custom environment directory importable as a Python package.
 
----
-
 ## `envs/intersection_env.py`
 
 The main custom HighwayEnv environment.
 
-Contains the intersection scenario, traffic generation, occlusion logic, local observations, traffic behavior, and communication-message generation.
+Contains:
 
-This is the primary **environment code** for the project.
+- T-intersection construction;
+- ego vehicle setup;
+- approaching traffic generation;
+- slow/fast traffic;
+- constant/accelerate/decelerate behavior;
+- parked obstruction vehicles;
+- partial/full sensing logic;
+- local observations;
+- truthful communication replies;
+- behavior/state message generation;
+- message-size definitions.
 
----
+This is the primary environment implementation.
 
 ## `scripts/test_intersection.py`
 
-Basic sanity test for the custom environment.
+Basic environment sanity testing.
 
-Used to verify that the intersection can initialize and execute correctly.
-
----
+Used to verify that the custom intersection initializes and executes correctly.
 
 ## `scripts/train_driving_world_model.py`
 
-Collects age-aware persistent-belief data and trains the learned driving world model.
+Collects age-aware persistent-belief transitions and trains the driving world model.
 
-This is the primary **world-model training code**.
+It trains the model across independent combinations of STATE and BEHAVIOR information.
 
----
+This is the primary world-model training script.
 
 ## `scripts/evaluate_driving_mpc.py`
 
-Loads the learned driving world model and evaluates MPC-based WAIT/TURN planning.
+Evaluates model-based WAIT/TURN planning using the learned world model.
 
-This is the primary **model-based driving evaluation code**.
-
----
+This is the main driving-planner evaluation script.
 
 ## `scripts/train_request_policy.py`
 
-Trains the PPO communication policy that chooses `NONE`, `REQUEST_LEFT`, or `REQUEST_RIGHT`.
+Trains the PPO communication policy.
 
-This is the primary **communication-agent training code**.
+PPO chooses:
 
----
+```text
+NONE
+LEFT_BEHAVIOR
+LEFT_STATE
+RIGHT_BEHAVIOR
+RIGHT_STATE
+```
+
+This is the primary communication-agent training script.
 
 ## `scripts/diagnose_request_value.py`
 
-Analyzes the planning value of LEFT and RIGHT information.
+Analyzes the planning value of additional information.
 
-Used to understand whether additional communication would meaningfully change the learned planner's decisions.
-
----
+Used to understand when communication could meaningfully change the world-model planner's decision.
 
 ## `scripts/evaluate_baselines.py`
 
-Evaluates No Communication, Full Oracle, Random Request, PPO, and Plan-Value communication strategies under a common driving setup.
+Evaluates the project's communication baselines under a common driving setup.
 
-This is the primary **baseline evaluation code**.
-
----
+This is the primary baseline evaluation script.
 
 ## `scripts/run_lambda_sweep.py`
 
-Runs the multi-cost and multi-seed PPO experiment.
+Runs communication-cost experiments across multiple lambda values and PPO seeds.
 
-Automatically trains policies, evaluates them, and stores the resulting metrics in CSV format.
+Automatically trains policies, evaluates them, and stores metrics in CSV format.
 
-This is the primary **final experiment runner**.
-
----
-
-## `models/driving_world_model_age_2k.pt`
-
-Final trained age-aware driving world model.
-
----
-
-## `models/request_policy_final.zip`
-
-Representative trained PPO request policy.
-
----
-
-## `results/lambda_sweep_raw.csv`
-
-Raw multi-seed communication-cost experiment results.
-
----
+This is the main final experiment runner.
 
 ## `.gitignore`
 
-Prevents temporary files, generated checkpoints, and other experiment artifacts from being unintentionally committed.
-
----
+Prevents temporary files, experimental checkpoints, caches, and other unwanted generated artifacts from being committed accidentally.
 
 ## `requirements.txt`
 
@@ -734,90 +1103,73 @@ Lists the Python dependencies required to run the project.
 
 ---
 
-# Running the Main Components
-
-## Test the Environment
-
-```bash id="vxvwo1"
-python scripts/test_intersection.py
-```
-
-## Evaluate the Driving Planner
-
-```bash id="s7m1n7"
-python scripts/evaluate_driving_mpc.py \
-  --model models/driving_world_model_age_2k.pt
-```
-
-## Evaluate Communication Baselines
-
-```bash id="35fl8e"
-python scripts/evaluate_baselines.py \
-  --world-model models/driving_world_model_age_2k.pt \
-  --ppo-model models/request_policy_final.zip \
-  --episodes 500 \
-  --communication-cost 5.0
-```
-
-## Run the Communication-Cost Sweep
-
-```bash id="j6nzyx"
-python scripts/run_lambda_sweep.py \
-  --lambdas 0.2 1.0 3.0 5.0 8.0 \
-  --seeds 0 1 2 \
-  --timesteps 20000 \
-  --eval-episodes 500 \
-  --output results/lambda_sweep_raw.csv
-```
-
----
-
-# Project Components and Assignment Requirements
-
-The repository is organized around the major project requirements.
+# Project Requirements Mapping
 
 | Project requirement | Implementation |
 |---|---|
 | Extend HighwayEnv | `envs/intersection_env.py` |
-| Partial observability | Occlusion and local-observation logic in the environment |
+| Partial observability | Partial/full sensing in `intersection_env.py` |
+| Dynamic traffic behavior | Constant/accelerate/decelerate traffic |
 | Driving world model | `scripts/train_driving_world_model.py` |
-| Trained driving model | `models/driving_world_model_age_2k.pt` |
-| Model-based driving planner | `scripts/evaluate_driving_mpc.py` |
-| Learned request policy | `scripts/train_request_policy.py` |
-| Trained request policy | `models/request_policy_final.zip` |
+| Model-based driving | Learned world model + MPC |
+| Request-policy RL | PPO in `scripts/train_request_policy.py` |
+| Learn when to request | `NONE` versus request actions |
+| Learn who to request | LEFT versus RIGHT |
+| Learn what to request | BEHAVIOR versus STATE |
+| Different message costs | 0.5 behavior units / 1.0 state unit |
+| Persistent information | 21-D age-aware belief |
+| Communication refresh | Separate state/behavior ages |
 | No-communication baseline | `scripts/evaluate_baselines.py` |
-| Full-information baseline | `scripts/evaluate_baselines.py` |
-| Random-request baseline | `scripts/evaluate_baselines.py` |
-| Planning-value reference | `scripts/diagnose_request_value.py`, `scripts/evaluate_baselines.py` |
+| Full-information reference | `scripts/evaluate_baselines.py` |
+| Random communication | `scripts/evaluate_baselines.py` |
+| Planning-value reference | `scripts/diagnose_request_value.py` |
 | Communication-cost sweep | `scripts/run_lambda_sweep.py` |
-| Multiple training seeds | `scripts/run_lambda_sweep.py` |
-| Raw experiment data | `results/lambda_sweep_raw.csv` |
+| Multiple random seeds | `scripts/run_lambda_sweep.py` |
+| Raw experimental data | `results/` |
+| Trained models | `models/` |
 
 ---
 
 # Summary
 
-The repository implements a complete selective-communication driving pipeline:
+The repository implements a selective-communication autonomous-driving pipeline:
 
-```text id="r86zds"
-PARTIALLY OBSERVABLE ENVIRONMENT
-              |
-              v
-     AGE-AWARE BELIEF
-              |
-              v
-      PPO COMMUNICATION
-              |
-              v
-       WORLD MODEL
-              |
-              v
-            MPC
-              |
-              v
-        WAIT / TURN
+```text
+PARTIALLY OBSERVABLE
+HIGHWAYENV SCENARIO
+        |
+        v
+LOCAL KINEMATIC SENSING
+        |
+        v
+AGE-AWARE PERSISTENT BELIEF
+        |
+        v
+PPO COMMUNICATION POLICY
+        |
+        |---- NONE
+        |---- LEFT_BEHAVIOR
+        |---- LEFT_STATE
+        |---- RIGHT_BEHAVIOR
+        |---- RIGHT_STATE
+        |
+        v
+UPDATED BELIEF
+        |
+        v
+LEARNED WORLD MODEL
+        |
+        v
+MPC PLANNER
+        |
+        v
+WAIT / TURN
 ```
 
-The world model handles driving prediction, MPC handles driving decisions, and PPO learns whether additional information is worth requesting.
+The world model predicts how the road scene evolves.
 
-Together, these components allow the project to study the central question of **when and what an autonomous vehicle should communicate under limited visibility and communication cost**.
+MPC uses those predictions to choose driving actions.
+
+PPO learns whether additional information is worth its communication cost, which vehicle should be queried, and whether inexpensive semantic behavior information or richer kinematic state information is needed.
+
+Together, these components allow the project to study communication-efficient cooperative sensing under partial observability, stale information, dynamic traffic behavior, and limited communication resources.
