@@ -75,8 +75,18 @@ METHODS = (
 # ============================================================
 
 NONE = RequestPolicyEnv.REQUEST_NONE
-LEFT = RequestPolicyEnv.REQUEST_LEFT
-RIGHT = RequestPolicyEnv.REQUEST_RIGHT
+LEFT_BEHAVIOR = RequestPolicyEnv.REQUEST_LEFT_BEHAVIOR
+LEFT_STATE = RequestPolicyEnv.REQUEST_LEFT_STATE
+RIGHT_BEHAVIOR = RequestPolicyEnv.REQUEST_RIGHT_BEHAVIOR
+RIGHT_STATE = RequestPolicyEnv.REQUEST_RIGHT_STATE
+
+NORMAL_REQUEST_ACTIONS = (
+    NONE,
+    LEFT_BEHAVIOR,
+    LEFT_STATE,
+    RIGHT_BEHAVIOR,
+    RIGHT_STATE,
+)
 
 
 # ============================================================
@@ -237,6 +247,8 @@ def apply_full_oracle_information(env):
 
     env.left_requests += 1
     env.right_requests += 1
+    env.behavior_requests += 2
+    env.state_requests += 2
 
     env.total_message_units += (
         message_units
@@ -305,6 +317,9 @@ def hypothetical_request_belief(
         env.right_requests
     )
 
+    saved_behavior_requests = env.behavior_requests
+    saved_state_requests = env.state_requests
+
     saved_total_cost = (
         env.total_communication_cost
     )
@@ -358,6 +373,9 @@ def hypothetical_request_belief(
     env.right_requests = (
         saved_right_requests
     )
+
+    env.behavior_requests = saved_behavior_requests
+    env.state_requests = saved_state_requests
 
     env.total_communication_cost = (
         saved_total_cost
@@ -415,132 +433,26 @@ def planner_value_for_belief(
 # ORACLE PLANNING-VALUE REQUEST
 # ============================================================
 
-def choose_planning_value_request(
-    env,
-):
-    """
-    Compare:
+def choose_planning_value_request(env):
+    """Oracle/reference planning-value baseline over all five actions."""
+    scores = {}
 
-        NONE
-        normal LEFT request
-        normal RIGHT request
+    for action in NORMAL_REQUEST_ACTIONS:
+        belief, request_cost = hypothetical_request_belief(env, action)
+        predicted_value = planner_value_for_belief(env, belief)
+        scores[action] = predicted_value - (request_cost / REWARD_SCALE)
 
-    using:
+    best_action = max(scores, key=scores.get)
 
-        predicted MPC return - communication cost
-
-    IMPORTANT:
-    This evaluates the actual possible reply before choosing.
-    Therefore this is an oracle/reference baseline.
-    """
-
-    # ========================================================
-    # NONE
-    # ========================================================
-
-    none_belief = (
-        env.belief.copy()
-    )
-
-    none_value = (
-        planner_value_for_belief(
-            env,
-            none_belief,
-        )
-    )
-
-    none_score = (
-        none_value
-    )
-
-    # ========================================================
-    # LEFT
-    # ========================================================
-
-    (
-        left_belief,
-        left_cost,
-    ) = hypothetical_request_belief(
-        env,
-        LEFT,
-    )
-
-    left_value = (
-        planner_value_for_belief(
-            env,
-            left_belief,
-        )
-    )
-
-    left_score = (
-        left_value
-        -
-        (
-            left_cost
-            / REWARD_SCALE
-        )
-    )
-
-    # ========================================================
-    # RIGHT
-    # ========================================================
-
-    (
-        right_belief,
-        right_cost,
-    ) = hypothetical_request_belief(
-        env,
-        RIGHT,
-    )
-
-    right_value = (
-        planner_value_for_belief(
-            env,
-            right_belief,
-        )
-    )
-
-    right_score = (
-        right_value
-        -
-        (
-            right_cost
-            / REWARD_SCALE
-        )
-    )
-
-    scores = {
-        NONE:
-            none_score,
-
-        LEFT:
-            left_score,
-
-        RIGHT:
-            right_score,
+    readable_scores = {
+        "none": scores[NONE] * REWARD_SCALE,
+        "left_behavior": scores[LEFT_BEHAVIOR] * REWARD_SCALE,
+        "left_state": scores[LEFT_STATE] * REWARD_SCALE,
+        "right_behavior": scores[RIGHT_BEHAVIOR] * REWARD_SCALE,
+        "right_state": scores[RIGHT_STATE] * REWARD_SCALE,
     }
 
-    best_action = max(
-        scores,
-        key=scores.get,
-    )
-
-    return (
-        best_action,
-        {
-            "none":
-                none_score
-                * REWARD_SCALE,
-
-            "left":
-                left_score
-                * REWARD_SCALE,
-
-            "right":
-                right_score
-                * REWARD_SCALE,
-        },
-    )
+    return best_action, readable_scores
 
 
 # ============================================================
@@ -566,11 +478,7 @@ def select_request(
 
         action = int(
             rng.choice(
-                [
-                    NONE,
-                    LEFT,
-                    RIGHT,
-                ]
+                NORMAL_REQUEST_ACTIONS
             )
         )
 
@@ -709,6 +617,9 @@ def run_normal_episode(
                     "right_requests"
                 ]
             ),
+
+        "behavior_requests": int(info["behavior_requests"]),
+        "state_requests": int(info["state_requests"]),
 
         "none_actions":
             int(
@@ -952,6 +863,9 @@ def run_full_oracle_episode(
                 env.right_requests
             ),
 
+        "behavior_requests": int(env.behavior_requests),
+        "state_requests": int(env.state_requests),
+
         "none_actions":
             0,
 
@@ -1003,6 +917,8 @@ def make_metrics():
         "requests": 0,
         "left_requests": 0,
         "right_requests": 0,
+        "behavior_requests": 0,
+        "state_requests": 0,
         "none_actions": 0,
 
         "initial_requests": 0,
@@ -1073,6 +989,9 @@ def add_result(
             "right_requests"
         ]
     )
+
+    metrics["behavior_requests"] += result["behavior_requests"]
+    metrics["state_requests"] += result["state_requests"]
 
     metrics[
         "none_actions"
@@ -1185,6 +1104,9 @@ def summarize_metrics(
                 "right_requests"
             ]
             / n,
+
+        "avg_behavior": metrics["behavior_requests"] / n,
+        "avg_state": metrics["state_requests"] / n,
 
         "avg_none":
             metrics[
@@ -1419,6 +1341,8 @@ def print_summary(
             f"{'NONE':>8}"
             f"{'LEFT':>8}"
             f"{'RIGHT':>8}"
+            f"{'BEHAV':>8}"
+            f"{'STATE':>8}"
             f"{'WAITS':>8}"
             f"{'MSG':>8}"
             f"{'COMM$':>9}"
@@ -1446,6 +1370,8 @@ def print_summary(
                 f"{result['avg_none']:>8.2f}"
                 f"{result['avg_left']:>8.2f}"
                 f"{result['avg_right']:>8.2f}"
+                f"{result['avg_behavior']:>8.2f}"
+                f"{result['avg_state']:>8.2f}"
                 f"{result['avg_waits']:>8.2f}"
                 f"{result['avg_message_units']:>8.2f}"
                 f"{result['avg_communication_cost']:>9.2f}"
@@ -1514,7 +1440,7 @@ def print_summary(
     print(
         (
             "  PLAN-VALUE* inspects the possible actual "
-            "reply before selecting NONE/LEFT/RIGHT."
+            "replies before selecting among all five request actions."
         )
     )
 
@@ -1531,7 +1457,7 @@ def main():
         "--world-model",
         default=(
             "models/"
-            "driving_world_model_age_2k.pt"
+            "driving_world_model_final_2k.pt"
         ),
     )
 
@@ -1539,7 +1465,7 @@ def main():
         "--ppo-model",
         default=(
             "models/"
-            "request_policy_ppo_20k_lambda5.zip"
+            "request_policy_lambda5p0_seed0.zip"
         ),
     )
 
