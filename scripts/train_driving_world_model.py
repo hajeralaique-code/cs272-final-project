@@ -95,11 +95,13 @@ VALUE_TO_BEHAVIOR = {
 # or communication reply has age 0. A remembered/predicted
 # belief becomes older after each WAIT.
 #
-# FULL OCCLUSION REQUEST:
+# STATE MESSAGE:
 #     returns x + speed and refreshes state age
 #
-# PARTIAL OCCLUSION REQUEST:
+# BEHAVIOR MESSAGE:
 #     returns behavior and refreshes behavior age
+#
+# Message type is independent of occlusion
 #
 # Local sensing can reveal x + speed whenever a vehicle is
 # physically visible, refreshing state age to zero.
@@ -342,61 +344,31 @@ def encode_behavior(
 # INFORMATION / BELIEF DESCRIPTION
 # ============================================================
 
-def make_information_state(
-    left_request=False,
-    right_request=False,
-):
+def make_information_state(left_state=False, left_behavior=False, right_state=False, right_behavior=False):
+    """Communication knowledge used for world-model dataset coverage.
+
+    State and behavior are independent information products.
+    Occlusion affects local sensing only; it does not choose message type.
     """
-    Describe which communication replies have been obtained.
-
-    These are NOT hard-coded driving decisions.
-
-    During training-data generation we expose the world model
-    to multiple possible information conditions so it learns
-    what predictions are possible with different messages.
-
-    A request means:
-
-        PARTIAL side:
-            behavior becomes known
-
-        FULL side:
-            x + speed become known
-
-    Local sensing is handled separately and always applies
-    whenever traffic is actually visible.
-    """
-
     return {
-        "left_request":
-            bool(
-                left_request
-            ),
-
-        "right_request":
-            bool(
-                right_request
-            ),
+        "left_state": bool(left_state),
+        "left_behavior": bool(left_behavior),
+        "right_state": bool(right_state),
+        "right_behavior": bool(right_behavior),
     }
 
 
-INFORMATION_CASES = (
+# Per side: 0=none, 1=behavior, 2=state, 3=state+behavior.
+# Across LEFT and RIGHT this gives 4 x 4 = 16 belief conditions.
+INFORMATION_CASES = tuple(
     make_information_state(
-        False,
-        False,
-    ),
-    make_information_state(
-        True,
-        False,
-    ),
-    make_information_state(
-        False,
-        True,
-    ),
-    make_information_state(
-        True,
-        True,
-    ),
+        left_state=left_mode in (2, 3),
+        left_behavior=left_mode in (1, 3),
+        right_state=right_mode in (2, 3),
+        right_behavior=right_mode in (1, 3),
+    )
+    for left_mode in range(4)
+    for right_mode in range(4)
 )
 
 
@@ -404,209 +376,26 @@ INFORMATION_CASES = (
 # KNOWLEDGE STATE CONSTRUCTION
 # ============================================================
 
-def make_knowledge_state(
-    env,
-    information_state,
-):
-    """
-    Construct an INITIAL ego belief.
-
-    This helper is mainly kept for compatibility with planner
-    and evaluation code.
-
-    At the instant this state is constructed:
-        visible local measurements have age 0
-        requested messages have age 0
-        unknown information has age 0 and known flag 0
-
-    Persistent aging/propagation across WAIT steps is handled
-    by collect_dataset() and apply_state_delta().
-    """
-
-    true_state = get_true_state(
-        env
-    )
-
-    left_requested = bool(
-        information_state[
-            "left_request"
-        ]
-    )
-
-    right_requested = bool(
-        information_state[
-            "right_request"
-        ]
-    )
-
-    left_partial = (
-        true_state[
-            "left_occlusion"
-        ]
-        == "partial"
-    )
-
-    right_partial = (
-        true_state[
-            "right_occlusion"
-        ]
-        == "partial"
-    )
-
-    left_visible = bool(
-        true_state[
-            "left_visible"
-        ]
-    )
-
-    right_visible = bool(
-        true_state[
-            "right_visible"
-        ]
-    )
-
-    left_state_known = (
-        left_visible
-        or (
-            left_requested
-            and not left_partial
-        )
-    )
-
-    left_behavior_known = (
-        left_requested
-        and left_partial
-    )
-
-    right_state_known = (
-        right_visible
-        or (
-            right_requested
-            and not right_partial
-        )
-    )
-
-    right_behavior_known = (
-        right_requested
-        and right_partial
-    )
-
-    left_x = (
-        normalize_x(
-            true_state[
-                "left_x"
-            ]
-        )
-        if left_state_known
-        else 0.0
-    )
-
-    left_speed = (
-        normalize_speed(
-            true_state[
-                "left_speed"
-            ]
-        )
-        if left_state_known
-        else 0.0
-    )
-
-    left_behavior = (
-        encode_behavior(
-            true_state[
-                "left_behavior"
-            ]
-        )
-        if left_behavior_known
-        else 0.0
-    )
-
-    right_x = (
-        normalize_x(
-            true_state[
-                "right_x"
-            ]
-        )
-        if right_state_known
-        else 0.0
-    )
-
-    right_speed = (
-        normalize_speed(
-            true_state[
-                "right_speed"
-            ]
-        )
-        if right_state_known
-        else 0.0
-    )
-
-    right_behavior = (
-        encode_behavior(
-            true_state[
-                "right_behavior"
-            ]
-        )
-        if right_behavior_known
-        else 0.0
-    )
-
-    return np.asarray(
-        [
-            normalize_speed(
-                true_state[
-                    "ego_speed"
-                ]
-            ),
-            normalize_x(
-                true_state[
-                    "ego_x"
-                ]
-            ),
-            normalize_ego_y(
-                true_state[
-                    "ego_y"
-                ]
-            ),
-
-            env.get_occlusion_level(
-                "left"
-            ),
-            float(
-                left_visible
-            ),
-            float(
-                left_state_known
-            ),
-            left_x,
-            left_speed,
-            0.0,
-            float(
-                left_behavior_known
-            ),
-            left_behavior,
-            0.0,
-
-            env.get_occlusion_level(
-                "right"
-            ),
-            float(
-                right_visible
-            ),
-            float(
-                right_state_known
-            ),
-            right_x,
-            right_speed,
-            0.0,
-            float(
-                right_behavior_known
-            ),
-            right_behavior,
-            0.0,
-        ],
-        dtype=np.float32,
-    )
+def make_knowledge_state(env, information_state):
+    """Construct an initial belief from local sensing plus optional messages."""
+    true_state = get_true_state(env)
+    lv = bool(true_state["left_visible"])
+    rv = bool(true_state["right_visible"])
+    lsk = lv or information_state["left_state"]
+    rsk = rv or information_state["right_state"]
+    lbk = information_state["left_behavior"]
+    rbk = information_state["right_behavior"]
+    return np.asarray([
+        normalize_speed(true_state["ego_speed"]), normalize_x(true_state["ego_x"]), normalize_ego_y(true_state["ego_y"]),
+        env.get_occlusion_level("left"), float(lv), float(lsk),
+        normalize_x(true_state["left_x"]) if lsk else 0.0,
+        normalize_speed(true_state["left_speed"]) if lsk else 0.0, 0.0,
+        float(lbk), encode_behavior(true_state["left_behavior"]) if lbk else 0.0, 0.0,
+        env.get_occlusion_level("right"), float(rv), float(rsk),
+        normalize_x(true_state["right_x"]) if rsk else 0.0,
+        normalize_speed(true_state["right_speed"]) if rsk else 0.0, 0.0,
+        float(rbk), encode_behavior(true_state["right_behavior"]) if rbk else 0.0, 0.0,
+    ], dtype=np.float32)
 
 
 # ============================================================
@@ -1108,16 +897,12 @@ def collect_dataset(
     """
     Collect experience from the randomized intersection.
 
-    Four parallel information histories are used only to give
-    the world model broad coverage:
+    Sixteen parallel information histories are used to give
+    the world model broad coverage over independent state/behavior knowledge:
 
-        NONE
-        LEFT
-        RIGHT
-        BOTH
+        each side independently has NONE, BEHAVIOR, STATE, or BOTH.
 
-    For LEFT/RIGHT/BOTH, the corresponding communication
-    message is received ONCE at the beginning of the history.
+    Communication information is received ONCE at the beginning of each history.
     It is not silently refreshed every WAIT.
 
     Afterward:
@@ -1307,108 +1092,26 @@ def collect_dataset(
                 RIGHT_STATE_AGE
             ] = 0.0
 
-        # Optional fresh communication event.
-        if (
-            apply_communication
-            and information_state is not None
-        ):
-            left_requested = bool(
-                information_state[
-                    "left_request"
-                ]
-            )
-            right_requested = bool(
-                information_state[
-                    "right_request"
-                ]
-            )
-
-            left_partial = (
-                true_state[
-                    "left_occlusion"
-                ]
-                == "partial"
-            )
-            right_partial = (
-                true_state[
-                    "right_occlusion"
-                ]
-                == "partial"
-            )
-
-            if left_requested:
-                if left_partial:
-                    belief[
-                        LEFT_BEHAVIOR_KNOWN
-                    ] = 1.0
-                    belief[
-                        LEFT_BEHAVIOR
-                    ] = encode_behavior(
-                        true_state[
-                            "left_behavior"
-                        ]
-                    )
-                    belief[
-                        LEFT_BEHAVIOR_AGE
-                    ] = 0.0
-                else:
-                    belief[
-                        LEFT_STATE_KNOWN
-                    ] = 1.0
-                    belief[
-                        LEFT_X
-                    ] = normalize_x(
-                        true_state[
-                            "left_x"
-                        ]
-                    )
-                    belief[
-                        LEFT_SPEED
-                    ] = normalize_speed(
-                        true_state[
-                            "left_speed"
-                        ]
-                    )
-                    belief[
-                        LEFT_STATE_AGE
-                    ] = 0.0
-
-            if right_requested:
-                if right_partial:
-                    belief[
-                        RIGHT_BEHAVIOR_KNOWN
-                    ] = 1.0
-                    belief[
-                        RIGHT_BEHAVIOR
-                    ] = encode_behavior(
-                        true_state[
-                            "right_behavior"
-                        ]
-                    )
-                    belief[
-                        RIGHT_BEHAVIOR_AGE
-                    ] = 0.0
-                else:
-                    belief[
-                        RIGHT_STATE_KNOWN
-                    ] = 1.0
-                    belief[
-                        RIGHT_X
-                    ] = normalize_x(
-                        true_state[
-                            "right_x"
-                        ]
-                    )
-                    belief[
-                        RIGHT_SPEED
-                    ] = normalize_speed(
-                        true_state[
-                            "right_speed"
-                        ]
-                    )
-                    belief[
-                        RIGHT_STATE_AGE
-                    ] = 0.0
+        # Optional fresh communication event. State and behavior are independent.
+        if apply_communication and information_state is not None:
+            if information_state["left_state"]:
+                belief[LEFT_STATE_KNOWN] = 1.0
+                belief[LEFT_X] = normalize_x(true_state["left_x"])
+                belief[LEFT_SPEED] = normalize_speed(true_state["left_speed"])
+                belief[LEFT_STATE_AGE] = 0.0
+            if information_state["left_behavior"]:
+                belief[LEFT_BEHAVIOR_KNOWN] = 1.0
+                belief[LEFT_BEHAVIOR] = encode_behavior(true_state["left_behavior"])
+                belief[LEFT_BEHAVIOR_AGE] = 0.0
+            if information_state["right_state"]:
+                belief[RIGHT_STATE_KNOWN] = 1.0
+                belief[RIGHT_X] = normalize_x(true_state["right_x"])
+                belief[RIGHT_SPEED] = normalize_speed(true_state["right_speed"])
+                belief[RIGHT_STATE_AGE] = 0.0
+            if information_state["right_behavior"]:
+                belief[RIGHT_BEHAVIOR_KNOWN] = 1.0
+                belief[RIGHT_BEHAVIOR] = encode_behavior(true_state["right_behavior"])
+                belief[RIGHT_BEHAVIOR_AGE] = 0.0
 
         # Keep unknown fields clean.
         if (
@@ -1685,7 +1388,7 @@ def collect_dataset(
         terminated = False
         truncated = False
 
-        # Initialize four histories. Communication is a fresh
+        # Initialize sixteen histories. Communication is a fresh
         # event here and will then age unless local sensing
         # refreshes the physical state.
         beliefs = []
@@ -2627,12 +2330,7 @@ def evaluate_information_levels(
     terminals,
 ):
 
-    names = (
-        "NONE",
-        "LEFT",
-        "RIGHT",
-        "BOTH",
-    )
+    names = tuple(f"CASE_{i:02d}" for i in range(len(INFORMATION_CASES)))
 
     model.eval()
 
@@ -2659,7 +2357,7 @@ def evaluate_information_levels(
                 len(
                     inputs
                 ),
-                4,
+                len(INFORMATION_CASES),
             )
 
             input_tensor = (
@@ -3136,7 +2834,7 @@ def main():
         "--model",
         default=(
             "models/"
-            "driving_world_model_mixed.pt"
+            "driving_world_model_message_choice.pt"
         ),
     )
 

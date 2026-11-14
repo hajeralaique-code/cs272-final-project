@@ -106,6 +106,16 @@ def parse_summary(output):
             output,
         ),
 
+        "avg_behavior_requests": extract(
+            r"Average behavior requests:\s+([0-9.]+)",
+            output,
+        ),
+
+        "avg_state_requests": extract(
+            r"Average state requests:\s+([0-9.]+)",
+            output,
+        ),
+
         "avg_waits": extract(
             r"Average waits:\s+([0-9.]+)",
             output,
@@ -258,6 +268,47 @@ def load_existing_csv(output_path):
             file
         )
 
+        required_columns = {
+            "lambda",
+            "seed",
+            "timesteps",
+            "eval_episodes",
+            "model",
+            "success_rate",
+            "collision_rate",
+            "timeout_rate",
+            "avg_requests",
+            "avg_initial_requests",
+            "avg_refresh_requests",
+            "avg_none_actions",
+            "avg_left_requests",
+            "avg_right_requests",
+            "avg_behavior_requests",
+            "avg_state_requests",
+            "avg_waits",
+            "avg_decisions",
+            "avg_message_units",
+            "avg_communication_cost",
+            "avg_episode_reward",
+        }
+
+        missing_columns = (
+            required_columns
+            - set(reader.fieldnames or [])
+        )
+
+        if missing_columns:
+            missing = ", ".join(
+                sorted(missing_columns)
+            )
+
+            raise RuntimeError(
+                "Existing sweep CSV uses an older result schema. "
+                f"Missing columns: {missing}. "
+                "Use a new --output filename for the final 5-action "
+                "message-choice sweep."
+            )
+
         for row in reader:
             converted = {
                 "lambda":
@@ -326,6 +377,16 @@ def load_existing_csv(output_path):
                 "avg_right_requests":
                     float(
                         row["avg_right_requests"]
+                    ),
+
+                "avg_behavior_requests":
+                    float(
+                        row["avg_behavior_requests"]
+                    ),
+
+                "avg_state_requests":
+                    float(
+                        row["avg_state_requests"]
                     ),
 
                 "avg_waits":
@@ -414,9 +475,9 @@ def print_summary(rows):
     if not rows:
         return
 
-    print("\n" + "=" * 100)
+    print("\n" + "=" * 120)
     print("LAMBDA SWEEP SUMMARY")
-    print("=" * 100)
+    print("=" * 120)
 
     print(
         f"{'LAMBDA':>8}"
@@ -427,11 +488,13 @@ def print_summary(rows):
         f"{'NONE':>9}"
         f"{'LEFT':>9}"
         f"{'RIGHT':>9}"
+        f"{'BEHAV':>9}"
+        f"{'STATE':>9}"
         f"{'MSG':>9}"
         f"{'REWARD':>10}"
     )
 
-    print("-" * 100)
+    print("-" * 120)
 
     sorted_rows = sorted(
         rows,
@@ -453,11 +516,13 @@ def print_summary(rows):
             f"{row['avg_none_actions']:>9.2f}"
             f"{row['avg_left_requests']:>9.2f}"
             f"{row['avg_right_requests']:>9.2f}"
+            f"{row['avg_behavior_requests']:>9.2f}"
+            f"{row['avg_state_requests']:>9.2f}"
             f"{row['avg_message_units']:>9.2f}"
             f"{row['avg_episode_reward']:>10.2f}"
         )
 
-    print("=" * 100)
+    print("=" * 120)
 
 
 # ============================================================
@@ -471,7 +536,7 @@ def main():
         "--world-model",
         default=(
             "models/"
-            "driving_world_model_age_2k.pt"
+            "driving_world_model_final_2k.pt"
         ),
     )
 
@@ -515,7 +580,7 @@ def main():
         "--output",
         default=(
             "results/"
-            "lambda_sweep_raw.csv"
+            "lambda_sweep_final_message_choice.csv"
         ),
     )
 

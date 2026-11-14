@@ -86,8 +86,10 @@ class RequestPolicyEnv(gym.Env):
 
     PPO actions:
         0 = NONE
-        1 = REQUEST_LEFT
-        2 = REQUEST_RIGHT
+        1 = LEFT_BEHAVIOR
+        2 = LEFT_STATE
+        3 = RIGHT_BEHAVIOR
+        4 = RIGHT_STATE
 
     Driving:
         frozen learned world model + MPC
@@ -97,11 +99,17 @@ class RequestPolicyEnv(gym.Env):
         traffic state is available only when genuinely visible.
 
     Communication:
-        partial occlusion request:
-            behavior message
+        PPO explicitly chooses the information type.
 
-        full occlusion request:
-            x + speed message
+        behavior message:
+            semantic behavior label
+            cost multiplier = 0.5
+
+        state message:
+            x + speed
+            cost multiplier = 1.0
+
+        Occlusion affects local sensing, not message selection.
 
     Belief:
         persistent
@@ -130,18 +138,26 @@ class RequestPolicyEnv(gym.Env):
     }
 
     REQUEST_NONE = 0
-    REQUEST_LEFT = 1
-    REQUEST_RIGHT = 2
+    REQUEST_LEFT_BEHAVIOR = 1
+    REQUEST_LEFT_STATE = 2
+    REQUEST_RIGHT_BEHAVIOR = 3
+    REQUEST_RIGHT_STATE = 4
 
     REQUEST_NAMES = {
         REQUEST_NONE:
             "NONE",
 
-        REQUEST_LEFT:
-            "REQUEST_LEFT",
+        REQUEST_LEFT_BEHAVIOR:
+            "LEFT_BEHAVIOR",
 
-        REQUEST_RIGHT:
-            "REQUEST_RIGHT",
+        REQUEST_LEFT_STATE:
+            "LEFT_STATE",
+
+        REQUEST_RIGHT_BEHAVIOR:
+            "RIGHT_BEHAVIOR",
+
+        REQUEST_RIGHT_STATE:
+            "RIGHT_STATE",
     }
 
     def __init__(
@@ -233,7 +249,7 @@ class RequestPolicyEnv(gym.Env):
         # ====================================================
 
         self.action_space = spaces.Discrete(
-            3
+            5
         )
 
         # ====================================================
@@ -301,6 +317,10 @@ class RequestPolicyEnv(gym.Env):
         self.left_requests = 0
 
         self.right_requests = 0
+
+        self.behavior_requests = 0
+
+        self.state_requests = 0
 
         self.waits = 0
 
@@ -854,7 +874,7 @@ class RequestPolicyEnv(gym.Env):
             float(
                 self.previous_request
             )
-            / 2.0
+            / 4.0
         )
 
         return np.concatenate(
@@ -889,18 +909,22 @@ class RequestPolicyEnv(gym.Env):
         """
         Apply the PPO communication action.
 
-        PPO decides ONLY:
-            NONE
-            LEFT
-            RIGHT
+        PPO learns:
+            WHEN to request:
+                NONE versus a communication action
 
-        The ENVIRONMENT determines the truthful reply.
+            WHO to request:
+                LEFT versus RIGHT
 
-        partial occlusion:
-            behavior
+            WHAT to request:
+                BEHAVIOR versus STATE
 
-        full occlusion:
-            position + speed
+        Message costs:
+            BEHAVIOR = 0.5 message units
+            STATE = 1.0 message unit
+
+        Every request pays its cost, so request frequency still
+        directly affects cumulative communication cost.
         """
 
         request_action = int(
@@ -908,17 +932,14 @@ class RequestPolicyEnv(gym.Env):
         )
 
         request_cost = 0.0
-
         received = None
-
         request_type = "NONE"
-
         message_type = "none"
-
+        requested_message_type = None
         side = None
 
         # ====================================================
-        # NONE
+        # DECODE PPO ACTION
         # ====================================================
 
         if (
@@ -928,30 +949,40 @@ class RequestPolicyEnv(gym.Env):
 
             self.none_actions += 1
 
-        # ====================================================
-        # LEFT
-        # ====================================================
-
         elif (
             request_action
-            == self.REQUEST_LEFT
+            == self.REQUEST_LEFT_BEHAVIOR
         ):
 
             side = "left"
-
+            requested_message_type = "behavior"
             self.left_requests += 1
-
-        # ====================================================
-        # RIGHT
-        # ====================================================
 
         elif (
             request_action
-            == self.REQUEST_RIGHT
+            == self.REQUEST_LEFT_STATE
+        ):
+
+            side = "left"
+            requested_message_type = "state"
+            self.left_requests += 1
+
+        elif (
+            request_action
+            == self.REQUEST_RIGHT_BEHAVIOR
         ):
 
             side = "right"
+            requested_message_type = "behavior"
+            self.right_requests += 1
 
+        elif (
+            request_action
+            == self.REQUEST_RIGHT_STATE
+        ):
+
+            side = "right"
+            requested_message_type = "state"
             self.right_requests += 1
 
         else:
@@ -967,9 +998,19 @@ class RequestPolicyEnv(gym.Env):
 
         if side is not None:
 
+            # Track WHAT information PPO chose to request.
+            if requested_message_type == "behavior":
+
+                self.behavior_requests += 1
+
+            elif requested_message_type == "state":
+
+                self.state_requests += 1
+
             message = (
                 self.sim.get_communication_message(
-                    side
+                    side,
+                    requested_message_type,
                 )
             )
 
@@ -979,11 +1020,9 @@ class RequestPolicyEnv(gym.Env):
                 ]
             )
 
-            # Message cost multiplier comes from the
-            # communication environment.
             message_units = float(
                 self.sim.get_message_cost_multiplier(
-                    side
+                    requested_message_type
                 )
             )
 
@@ -1008,24 +1047,14 @@ class RequestPolicyEnv(gym.Env):
 
             if side == "left":
 
-                state_was_known = bool(
-                    self.belief[
-                        LEFT_STATE_KNOWN
-                    ]
-                    >= 0.5
-                )
+                if requested_message_type == "state":
 
-                behavior_was_known = bool(
-                    self.belief[
-                        LEFT_BEHAVIOR_KNOWN
-                    ]
-                    >= 0.5
-                )
-
-                if (
-                    message_type
-                    == "full_state"
-                ):
+                    state_was_known = bool(
+                        self.belief[
+                            LEFT_STATE_KNOWN
+                        ]
+                        >= 0.5
+                    )
 
                     self.belief[
                         LEFT_STATE_KNOWN
@@ -1086,10 +1115,14 @@ class RequestPolicyEnv(gym.Env):
                             "INITIAL_LEFT_STATE"
                         )
 
-                elif (
-                    message_type
-                    == "behavior"
-                ):
+                else:
+
+                    behavior_was_known = bool(
+                        self.belief[
+                            LEFT_BEHAVIOR_KNOWN
+                        ]
+                        >= 0.5
+                    )
 
                     self.belief[
                         LEFT_BEHAVIOR_KNOWN
@@ -1135,37 +1168,20 @@ class RequestPolicyEnv(gym.Env):
                             "INITIAL_LEFT_BEHAVIOR"
                         )
 
-                else:
-
-                    raise ValueError(
-                        "Unknown LEFT message type: "
-                        f"{message_type}"
-                    )
-
             # =================================================
             # RIGHT MESSAGE
             # =================================================
 
             else:
 
-                state_was_known = bool(
-                    self.belief[
-                        RIGHT_STATE_KNOWN
-                    ]
-                    >= 0.5
-                )
+                if requested_message_type == "state":
 
-                behavior_was_known = bool(
-                    self.belief[
-                        RIGHT_BEHAVIOR_KNOWN
-                    ]
-                    >= 0.5
-                )
-
-                if (
-                    message_type
-                    == "full_state"
-                ):
+                    state_was_known = bool(
+                        self.belief[
+                            RIGHT_STATE_KNOWN
+                        ]
+                        >= 0.5
+                    )
 
                     self.belief[
                         RIGHT_STATE_KNOWN
@@ -1226,10 +1242,14 @@ class RequestPolicyEnv(gym.Env):
                             "INITIAL_RIGHT_STATE"
                         )
 
-                elif (
-                    message_type
-                    == "behavior"
-                ):
+                else:
+
+                    behavior_was_known = bool(
+                        self.belief[
+                            RIGHT_BEHAVIOR_KNOWN
+                        ]
+                        >= 0.5
+                    )
 
                     self.belief[
                         RIGHT_BEHAVIOR_KNOWN
@@ -1274,13 +1294,6 @@ class RequestPolicyEnv(gym.Env):
                         request_type = (
                             "INITIAL_RIGHT_BEHAVIOR"
                         )
-
-                else:
-
-                    raise ValueError(
-                        "Unknown RIGHT message type: "
-                        f"{message_type}"
-                    )
 
         self.previous_request = (
             request_action
@@ -1376,6 +1389,10 @@ class RequestPolicyEnv(gym.Env):
         self.left_requests = 0
 
         self.right_requests = 0
+
+        self.behavior_requests = 0
+
+        self.state_requests = 0
 
         self.waits = 0
 
@@ -1628,6 +1645,12 @@ class RequestPolicyEnv(gym.Env):
             "right_requests":
                 self.right_requests,
 
+            "behavior_requests":
+                self.behavior_requests,
+
+            "state_requests":
+                self.state_requests,
+
             "waits":
                 self.waits,
 
@@ -1746,11 +1769,19 @@ def train_request_policy(
     )
 
     print(
-        "  1 = REQUEST_LEFT"
+        "  1 = LEFT_BEHAVIOR"
     )
 
     print(
-        "  2 = REQUEST_RIGHT"
+        "  2 = LEFT_STATE"
+    )
+
+    print(
+        "  3 = RIGHT_BEHAVIOR"
+    )
+
+    print(
+        "  4 = RIGHT_STATE"
     )
 
     print(
@@ -2044,6 +2075,10 @@ def evaluate_policy(
 
     total_right_requests = 0
 
+    total_behavior_requests = 0
+
+    total_state_requests = 0
+
     total_waits = 0
 
     total_decisions = 0
@@ -2280,6 +2315,18 @@ def evaluate_policy(
                 ]
             )
 
+            total_behavior_requests += (
+                info[
+                    "behavior_requests"
+                ]
+            )
+
+            total_state_requests += (
+                info[
+                    "state_requests"
+                ]
+            )
+
             total_waits += (
                 info[
                     "waits"
@@ -2369,6 +2416,20 @@ def evaluate_policy(
                     "    Right requests:",
                     info[
                         "right_requests"
+                    ],
+                )
+
+                print(
+                    "    Behavior requests:",
+                    info[
+                        "behavior_requests"
+                    ],
+                )
+
+                print(
+                    "    State requests:",
+                    info[
+                        "state_requests"
                     ],
                 )
 
@@ -2497,6 +2558,20 @@ def evaluate_policy(
     )
 
     print(
+        "Average behavior requests:",
+        (
+            f"{total_behavior_requests / episodes:.2f}"
+        ),
+    )
+
+    print(
+        "Average state requests:",
+        (
+            f"{total_state_requests / episodes:.2f}"
+        ),
+    )
+
+    print(
         "Average waits:",
         f"{total_waits / episodes:.2f}",
     )
@@ -2542,7 +2617,7 @@ def main():
         "--world-model",
         default=(
             "models/"
-            "driving_world_model_age_2k.pt"
+            "driving_world_model_final_2k.pt"
         ),
     )
 
@@ -2550,7 +2625,7 @@ def main():
         "--output-model",
         default=(
             "models/"
-            "request_policy_ppo_age"
+            "request_policy_message_choice"
         ),
     )
 

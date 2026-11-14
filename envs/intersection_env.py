@@ -1110,7 +1110,7 @@ class OccludedIntersectionEnv(IntersectionEnv):
         )
 
     # ========================================================
-    # VISIBILITY GEOMETRY
+    # LOCAL TRAFFIC VISIBILITY / SENSING
     # ========================================================
 
     def _visibility_boundary(
@@ -1118,12 +1118,21 @@ class OccludedIntersectionEnv(IntersectionEnv):
         side,
     ):
         """
-        Partial obstruction:
-            traffic becomes locally visible earlier.
+        Boundary used only for FULL occlusion.
 
-        Full obstruction:
-            traffic becomes locally visible only near
-            the intersection.
+        PARTIAL OCCLUSION:
+            position + speed are locally observable throughout
+            the decision scenario.
+
+            Behavior is still hidden.
+
+        FULL OCCLUSION:
+            position + speed remain hidden until the vehicle
+            emerges near the intersection.
+
+            Behavior is still hidden.
+
+        Communication is separate from this sensing rule.
         """
 
         if side == "left":
@@ -1145,59 +1154,103 @@ class OccludedIntersectionEnv(IntersectionEnv):
                 "'left' or 'right'"
             )
 
+        # Partial traffic does not use a distance visibility
+        # boundary because its kinematic state is locally
+        # observable.
         if occlusion_type == "partial":
 
-            return 35.0
+            return None
 
+        # Full occlusion hides the vehicle until it emerges
+        # close to the intersection.
         return 11.0
+
 
     def is_traffic_visible(
         self,
         vehicle,
     ):
         """
-        Determine whether approaching traffic is currently
-        visible through local sensing.
+        Determine whether position + speed are available through
+        local sensing.
 
-        No hidden state is exposed outside the corresponding
-        visibility window.
+        PARTIAL:
+            position + speed are available locally.
+
+        FULL:
+            position + speed are hidden until the vehicle enters
+            the emergence region near the intersection.
+
+        Behavior is NEVER revealed by this function.
         """
+
+        if vehicle is self.left_traffic:
+
+            side = "left"
+
+            occlusion_type = (
+                self.left_occlusion
+            )
+
+        elif vehicle is self.right_traffic:
+
+            side = "right"
+
+            occlusion_type = (
+                self.right_occlusion
+            )
+
+        else:
+
+            return False
+
+        # ----------------------------------------------------
+        # PARTIAL OCCLUSION
+        #
+        # Ego has enough local sensing to observe the vehicle's
+        # kinematic state:
+        #
+        #     position
+        #     speed
+        #
+        # Behavior remains unknown unless communicated.
+        # ----------------------------------------------------
+
+        if occlusion_type == "partial":
+
+            return True
+
+        # ----------------------------------------------------
+        # FULL OCCLUSION
+        #
+        # The vehicle remains hidden until it emerges close to
+        # the intersection.
+        # ----------------------------------------------------
+
+        boundary = (
+            self._visibility_boundary(
+                side
+            )
+        )
 
         x = float(
             vehicle.position[0]
         )
 
-        if vehicle is self.left_traffic:
+        return (
+            -boundary
+            <= x
+            <= boundary
+        )
 
-            boundary = (
-                self._visibility_boundary(
-                    "left"
-                )
-            )
-
-            return (
-                -boundary
-                <= x
-                <= boundary
-            )
-
-        if vehicle is self.right_traffic:
-
-            boundary = (
-                self._visibility_boundary(
-                    "right"
-                )
-            )
-
-            return (
-                -boundary
-                <= x
-                <= boundary
-            )
-
-        return False
 
     def get_visible_traffic(self):
+        """
+        Return traffic whose position and speed are currently
+        available through local sensing.
+
+        This never exposes behavior.
+        """
 
         visible = []
 
@@ -1303,18 +1356,75 @@ class OccludedIntersectionEnv(IntersectionEnv):
     def get_communication_message(
         self,
         side,
+        message_type,
     ):
         """
-        Truthful response from a connected vehicle.
+        Return truthful information requested from a connected
+        vehicle.
 
-        PARTIAL OCCLUSION:
-            message communicates behavior.
+        IMPORTANT:
+        The request policy chooses BOTH:
 
-        FULL OCCLUSION:
-            message communicates position and speed.
+            1. which side to request:
+                   left / right
 
-        This method does NOT choose whether to request.
+            2. what information to request:
+                   behavior / state
+
+        Occlusion does NOT determine the message type.
+
+        BEHAVIOR MESSAGE:
+            Returns only the semantic traffic behavior:
+                constant
+                accelerate
+                decelerate
+
+            This is the cheaper message.
+
+        STATE MESSAGE:
+            Returns the current kinematic state:
+                position
+                speed
+
+            This is the more expensive message.
+
+        The environment only provides the truthful answer.
+        It does NOT decide whether the ego should communicate.
         """
+
+        # ----------------------------------------------------
+        # Validate side
+        # ----------------------------------------------------
+
+        if side not in (
+            "left",
+            "right",
+        ):
+            raise ValueError(
+                "side must be "
+                "'left' or 'right'"
+            )
+
+        # ----------------------------------------------------
+        # Validate requested information type
+        # ----------------------------------------------------
+
+        if message_type not in (
+            "behavior",
+            "state",
+        ):
+            raise ValueError(
+                "message_type must be "
+                "'behavior' or 'state'"
+            )
+
+        # ----------------------------------------------------
+        # Obtain simulator ground truth.
+        #
+        # This does NOT automatically enter the ego belief.
+        # It is used only to construct the truthful reply that
+        # the ego explicitly requested.
+        # ----------------------------------------------------
 
         true_state = (
             self.get_true_traffic_state(
@@ -1322,12 +1432,11 @@ class OccludedIntersectionEnv(IntersectionEnv):
             )
         )
 
-        if (
-            true_state[
-                "occlusion"
-            ]
-            == "partial"
-        ):
+        # ----------------------------------------------------
+        # CHEAP SEMANTIC MESSAGE
+        # ----------------------------------------------------
+
+        if message_type == "behavior":
 
             return {
                 "message_type":
@@ -1338,6 +1447,14 @@ class OccludedIntersectionEnv(IntersectionEnv):
                         "behavior"
                     ],
             }
+
+        # ----------------------------------------------------
+        # RICHER KINEMATIC STATE MESSAGE
+        # ----------------------------------------------------
+        #
+        # Keep the returned name "full_state" for compatibility
+        # with the existing belief-update code.
+        # ----------------------------------------------------
 
         return {
             "message_type":
@@ -1354,51 +1471,55 @@ class OccludedIntersectionEnv(IntersectionEnv):
                 ],
         }
 
+
     # ========================================================
     # COMMUNICATION MESSAGE SIZE / COST
     # ========================================================
 
     def get_message_cost_multiplier(
         self,
-        side,
+        message_type,
     ):
         """
-        Relative communication cost.
+        Relative communication cost based on WHAT information
+        was requested.
 
-        Partial message:
-            behavior label only
-            lower cost
+        BEHAVIOR:
+            semantic behavior label
+            0.5 message units
 
-        Full message:
+        STATE:
             position + speed
-            higher cost
+            1.0 message unit
+
+        Cost is independent of occlusion.
+
+        The total communication penalty is still handled by the
+        request-policy environment as:
+
+            communication_cost * message_units
+
+        Therefore:
+            more requests -> more total cost
+
+        and:
+            richer requests -> more cost per request
         """
 
-        if side == "left":
-
-            occlusion = (
-                self.left_occlusion
-            )
-
-        elif side == "right":
-
-            occlusion = (
-                self.right_occlusion
-            )
-
-        else:
-
-            raise ValueError(
-                "side must be "
-                "'left' or 'right'"
-            )
-
-        if occlusion == "partial":
+        if message_type == "behavior":
 
             return 0.5
 
-        return 1.0
+        if message_type == "state":
 
+            return 1.0
+
+        raise ValueError(
+            "message_type must be "
+            "'behavior' or 'state'"
+        )
+
+    
     # ========================================================
     # LOCAL EGO OBSERVATION
     # ========================================================
