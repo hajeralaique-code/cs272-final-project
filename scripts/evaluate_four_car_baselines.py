@@ -1206,9 +1206,20 @@ def evaluate_method_for_seed(
         ):
 
             # Match the PPO sweep evaluation convention.
+            # NON-OVERLAPPING HELD-OUT EVALUATION BLOCKS
+            #
+            # seed 0 -> 10000-10199
+            # seed 1 -> 10200-10399
+            # seed 2 -> 10400-10599
+            #
+            # This prevents the three evaluation sets from overlapping.
+
             episode_seed = (
-                training_seed
-                + 10000
+                10000
+                + (
+                    training_seed
+                    * args.episodes
+                )
                 + episode
             )
 
