@@ -1,0 +1,2 @@
+lambda,collisions,collision_after_none,collision_after_request,mean_predicted_turn_reward,std_predicted_turn_reward,collisions_turn_reward_le_0,collisions_turn_reward_0_to_80,collisions_turn_reward_80_to_95,collisions_turn_reward_ge_95,collisions_wait_0,collisions_wait_1_to_5,collisions_wait_6_to_10,collisions_wait_ge_11
+5.0,104,66,38,73.05388554500846,43.404378462305345,9,22,30,43,24,58,16,6
