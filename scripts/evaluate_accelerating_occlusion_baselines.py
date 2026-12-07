@@ -18,8 +18,8 @@ policy_base.RequestPolicyEnv = AcceleratingOcclusionRequestPolicyEnv
 
 import evaluate_four_car_baselines as baseline_base
 
-
-LAMBDAS = (0.2, 1.0, 3.0, 5.0, 8.0)
+# only running the baseline comparison evaluation for the best lambda value as per the main experiment results.
+LAMBDAS = (5.0,)
 SEEDS = (0, 1, 2)
 EPISODES = 200
 
