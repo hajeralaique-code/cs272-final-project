@@ -1,3 +1,5 @@
 highway-env
 gymnasium
 numpy
+torch
+stable-baselines3
