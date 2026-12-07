@@ -1,6 +1,8 @@
 # Communication-Efficient World Models for Connected Driving
 
-CS 272 Final Project — Fall 2026
+CS 272 Final Project - Fall 2026
+
+Kumari Shyama and Hajera Laique
 
 ## Overview
 
