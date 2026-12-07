@@ -57,7 +57,7 @@ The final PPO policy at $\lambda=5$ achieved **82.50 ± 0.50% task success** whi
 
 ## Additional Robustness Experiment
 
-We also evaluate the communication policy under a stricter acceleration and occlusion scenario.
+We also evaluate the communication policy under a stricter acceleration and occlusion scenario. The pipeline remains same. Every environment rest dynamically chooses 1-2 cars to accelerate and with different occlusion levels on the left and right sides of the ego vehicle.
 
 Relevant scripts:
 - `scripts/accelerating_occlusion_scenario.py`
@@ -69,7 +69,8 @@ Relevant scripts:
 Results:
 - `results/accelerating_occlusion_lambda_results.csv`
 - `results/accelerating_occlusion_lambda_summary.csv`
-- `results/acceleration_baselines.csv`
+- `results/accelerating_occlusion_baselines.csv`
+- `results/accelerating_occlusion_baselines_summary.csv`
 
 ## Running
 
